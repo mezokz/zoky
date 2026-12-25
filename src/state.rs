@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
+use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 use zoky_app::apps::{
     InstalledApp, extract_launch_query, find_best_app, find_exact_app, find_matching_apps,
@@ -289,26 +290,45 @@ fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
         } else {
             "search_google"
         };
+        let action = json!({"action": tool, "query": query});
         return Some(format!(
-            "Пользователь просит поиск по запросу «{query}». Используй действие {tool} \
-             с query «{query}» и не меняй запрос."
+            "Пользователь просит поиск. Сразу выполни действие {action}. \
+             Не меняй запрос и не выдумывай результаты."
         ));
     }
 
     if let Some(path) = detect_open_path_request(text) {
+        let action = json!({"action": "open_path", "path": path});
         return Some(format!(
-            "Пользователь просит открыть путь «{path}». Используй действие open_path \
-             с path «{path}», а не find_apps."
+            "Пользователь просит открыть путь. Выполни действие {action}."
+        ));
+    }
+
+    if looks_like_process_request(&lower) {
+        let target = extract_process_target(text).unwrap_or_else(|| text.trim().to_owned());
+        let quoted = shell_single_quote(&target);
+        let diagnostic = json!({
+            "action": "terminal",
+            "command": format!("pgrep -af {quoted}")
+        });
+        return Some(format!(
+            "Пользователь просит управлять процессом «{target}». Начни с диагностики: \
+             выполни действие {diagnostic}. Не объединяй диагностику и остановку. \
+             Если процесс найден, следующим действием останови его через terminal \
+             (`pkill -f` или `kill PID`). Если это systemd/служба — используй systemctl, \
+             не убивай PID 1. Не используй pactl, find_apps и run_command."
         ));
     }
 
     if looks_like_volume_request(&lower) {
-        return Some(
-            "Пользователь просит изменить громкость/звук. Используй действие terminal \
-             с командой вроде pactl set-sink-volume @DEFAULT_SINK@ 70%. \
+        let command = extract_percentage(text)
+            .map(|percent| format!("pactl set-sink-volume @DEFAULT_SINK@ {percent}%"))
+            .unwrap_or_else(|| "pactl set-sink-volume @DEFAULT_SINK@ 50%".to_owned());
+        let action = json!({"action": "terminal", "command": command});
+        return Some(format!(
+            "Пользователь просит изменить громкость. Выполни действие {action}. \
              Не используй find_apps и run_command."
-                .to_owned(),
-        );
+        ));
     }
 
     if looks_like_compound_request(text) {
@@ -319,12 +339,31 @@ fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
     }
 
     let query = extract_launch_query(text)?;
+    let action = json!({"action": "find_apps", "query": query});
     Some(format!(
         "Пользователь просит открыть/запустить приложение («{query}»). \
-         Если команда не очевидна — найди приложение через find_apps \
-         (ключевые слова можно перевести на английский), затем вызови run_command \
-         с точной командой из результата."
+         Начни с действия {action}. После результата find_apps следующим отдельным \
+         действием вызови run_command с точной командой из результата. \
+         Не объединяй их в shell-команду или пайп. Не используй kill/pkill и terminal \
+         для запуска приложения."
     ))
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn extract_percentage(text: &str) -> Option<u32> {
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    let value: u32 = digits.parse().ok()?;
+    (value <= 150).then_some(value)
 }
 
 fn execute_run_command(
@@ -342,10 +381,27 @@ fn execute_run_command(
     // Модель должна передать команду/имя из результата find_apps или list_apps.
     // Разрешаем точное совпадение, а также общий поиск по метаданным, если модель
     // назвала приложение чуть иначе.
-    let exact = find_exact_app(requested, apps);
+    let mut exact = find_exact_app(requested, apps);
+    if exact.is_none()
+        && let Some(first) = requested.split_whitespace().next()
+    {
+        // Слабая модель иногда добавляет аргументы к команде приложения
+        // («com.discordapp.Discord --version»). Запускаем приложение штатно.
+        exact = find_exact_app(first, apps);
+    }
+    if exact.is_none() && (requested.contains("find_apps") || requested.contains("run_command")) {
+        return Err(
+            "Не объединяй инструменты в одну команду. Сначала отдельным действием вызови \
+             find_apps, затем run_command с точной командой из результата. \
+             Для shell-команд используй terminal."
+                .to_owned(),
+        );
+    }
     if exact.is_none() && looks_like_shell_command(requested) {
         return Err(
-            "Это shell-команда, а не приложение. Используй действие terminal с этой командой."
+            "Это shell-команда, а не приложение. run_command запускает только приложения. \
+             Для запуска приложения возьми точную команду из find_apps; \
+             для shell-операций используй terminal."
                 .to_owned(),
         );
     }
@@ -424,6 +480,19 @@ fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Не указана команда терминала.".to_owned())?;
+    let lower_command = command.to_lowercase();
+    let stops_process = lower_command.contains("pkill")
+        || lower_command.contains("kill ")
+        || lower_command.contains("kill -");
+    let diagnoses_process = lower_command.contains("pgrep") || lower_command.contains("ps ");
+    if stops_process && diagnoses_process {
+        return Err(
+            "Не объединяй диагностику и остановку процесса в одну команду. \
+             Сначала выполни только диагностику (`pgrep -af ...` или `ps ...`), \
+             посмотри PID, затем отдельным вызовом останови процесс."
+                .to_owned(),
+        );
+    }
 
     let output = Command::new("timeout")
         .args(["15", "sh", "-c", command])
@@ -589,6 +658,48 @@ fn looks_like_compound_request(request: &str) -> bool {
         "создай",
     ];
     verbs.iter().filter(|verb| lower.contains(**verb)).count() >= 2
+}
+
+fn looks_like_process_request(lower: &str) -> bool {
+    let process_words = [
+        "процесс",
+        "process",
+        "останови",
+        "остановить",
+        "заверши",
+        "завершить",
+        "убей",
+        "убить",
+        "kill",
+        "pkill",
+        "systemctl",
+        "служб",
+    ];
+    let has_word = process_words.iter().any(|word| lower.contains(word));
+    let is_process = lower.contains("процесс")
+        || lower.contains("process")
+        || lower.contains("служб")
+        || lower.contains("systemctl")
+        || lower.contains("pgrep")
+        || lower.contains("pkill");
+    has_word && is_process
+}
+
+fn extract_process_target(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    for marker in ["процесс ", "process ", "службу ", "служба "] {
+        if let Some(index) = lower.find(marker) {
+            let start = index + marker.len();
+            let target = text[start..]
+                .trim()
+                .trim_matches(['"', '\'', '«', '»', '.', '!', '?', ','])
+                .trim();
+            if !target.is_empty() {
+                return Some(target.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn looks_like_volume_request(lower: &str) -> bool {
@@ -860,15 +971,6 @@ fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
     if !youtube && !google {
         return None;
     }
-    let search = lower.contains("найди")
-        || lower.contains("найти")
-        || lower.contains("поищи")
-        || lower.contains("поиск")
-        || lower.contains("search");
-    if !search {
-        return None;
-    }
-
     const STOP_WORDS: &[&str] = &[
         "пожалуйста",
         "найди",
@@ -876,6 +978,14 @@ fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
         "поищи",
         "поиск",
         "search",
+        "открой",
+        "открыть",
+        "запусти",
+        "запустить",
+        "включи",
+        "посмотри",
+        "смотреть",
+        "покажи",
         "ютубе",
         "ютуб",
         "youtube",
@@ -1007,6 +1117,14 @@ mod tests {
             detect_search_request("найди в ютубе смешные видео"),
             Some(("search_youtube", "смешные видео".to_owned()))
         );
+        assert_eq!(
+            detect_search_request("ютуб пятёрка"),
+            Some(("search_youtube", "пятёрка".to_owned()))
+        );
+        assert_eq!(
+            detect_search_request("открой ютуб пятёрка"),
+            Some(("search_youtube", "пятёрка".to_owned()))
+        );
     }
 
     #[test]
@@ -1037,6 +1155,25 @@ mod tests {
     }
 
     #[test]
+    fn agent_context_contains_concrete_actions() {
+        let launch = build_agent_context("запусти дискорд", &[]).unwrap();
+        assert!(launch.contains("\"action\":\"find_apps\""));
+        assert!(launch.contains("\"query\":\"дискорд\""));
+
+        let process = build_agent_context("Останови процесс discord", &[]).unwrap();
+        assert!(process.contains("\"action\":\"terminal\""));
+        assert!(process.contains("pgrep -af"));
+        assert!(process.contains("discord"));
+
+        let volume = build_agent_context("поставь громкость 60", &[]).unwrap();
+        assert!(volume.contains("pactl set-sink-volume @DEFAULT_SINK@ 60%"));
+
+        let search = build_agent_context("ютуб пятёрка", &[]).unwrap();
+        assert!(search.contains("\"action\":\"search_youtube\""));
+        assert!(search.contains("\"query\":\"пятёрка\""));
+    }
+
+    #[test]
     fn detects_open_path_requests() {
         assert_eq!(
             detect_open_path_request("открой файлы в папке /"),
@@ -1063,6 +1200,11 @@ mod tests {
         let error = execute_run_command(&action, &[]).unwrap_err();
         assert!(error.contains("terminal"));
         assert!(looks_like_volume_request("поставь громкость 70"));
+        assert!(looks_like_process_request("останови процесс discord"));
+        assert_eq!(
+            extract_process_target("Останови процесс системд запрет").as_deref(),
+            Some("системд запрет")
+        );
     }
 
     #[test]
