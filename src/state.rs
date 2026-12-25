@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -8,8 +8,8 @@ use zoky_app::apps::{
     InstalledApp, extract_launch_query, find_best_app, find_exact_app, find_matching_apps,
     launch_installed_app, list_installed_apps,
 };
-use zoky_app::config::Settings;
 use zoky_app::brain::{ActionSummary, AgentAction};
+use zoky_app::config::Settings;
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
 const MAX_AGENT_ITERATIONS: usize = 6;
@@ -132,6 +132,7 @@ impl AppState {
                 "find_apps" => execute_find_apps(action, &apps),
                 "terminal" => execute_terminal(action),
                 "run_command" => execute_run_command(action, &apps),
+                "open_path" => execute_open_path(action),
                 "list_apps" => execute_list_apps(&apps),
                 "open_url" => execute_open_url(action),
                 "search_google" => execute_search(action, "search_google", "Google"),
@@ -252,8 +253,27 @@ impl AppState {
     }
 }
 
-
 fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
+    let lower = text.to_lowercase();
+    if let Some((kind, query)) = detect_search_request(&lower) {
+        let tool = if kind == "search_youtube" {
+            "search_youtube"
+        } else {
+            "search_google"
+        };
+        return Some(format!(
+            "Пользователь просит поиск по запросу «{query}». Используй действие {tool} \
+             с query «{query}» и не меняй запрос."
+        ));
+    }
+
+    if let Some(path) = detect_open_path_request(text) {
+        return Some(format!(
+            "Пользователь просит открыть путь «{path}». Используй действие open_path \
+             с path «{path}», а не find_apps."
+        ));
+    }
+
     let query = extract_launch_query(text)?;
     Some(format!(
         "Пользователь просит открыть/запустить приложение («{query}»). \
@@ -269,8 +289,10 @@ fn execute_run_command(
 ) -> Result<ActionSummary, String> {
     let requested = action.command().map(str::trim).unwrap_or_default();
     if requested.is_empty() {
-        return Err("Не указана команда приложения. Вызови find_apps и выбери команду из результата."
-            .to_owned());
+        return Err(
+            "Не указана команда приложения. Вызови find_apps и выбери команду из результата."
+                .to_owned(),
+        );
     }
 
     // Модель должна передать команду/имя из результата find_apps или list_apps.
@@ -303,11 +325,17 @@ fn execute_find_apps(action: &AgentAction, apps: &[InstalledApp]) -> Result<Acti
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Не указан запрос для поиска приложений.".to_owned())?;
+    if looks_like_filesystem_path(query) {
+        return Err(format!(
+            "«{query}» — это путь, а не приложение. Используй действие open_path с path «{query}»."
+        ));
+    }
     let matches = find_matching_apps(query, apps);
     if matches.is_empty() {
         return Err(format!(
-            "По запросу «{query}» приложения не найдены. Попробуй find_apps с другими \
-             ключевыми словами (например, переведи запрос на английский) или list_apps."
+            "По запросу «{query}» приложения не найдены. Не используй list_apps. \
+             Попробуй find_apps с более простым названием (можно перевести на английский) \
+             или terminal, если нужна команда."
         ));
     }
 
@@ -388,6 +416,88 @@ fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
     }
 }
 
+/// Открывает папку или файл системным приложением по умолчанию.
+fn execute_open_path(action: &AgentAction) -> Result<ActionSummary, String> {
+    let raw = action
+        .path()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Не указан путь для открытия.".to_owned())?;
+    let raw = raw.trim_matches(['"', '\'', '«', '»']);
+    let expanded = expand_home_path(raw);
+    let path = PathBuf::from(&expanded);
+    if !path.exists() {
+        return Err(format!(
+            "Путь «{expanded}» не существует. Проверь путь или используй terminal."
+        ));
+    }
+
+    Command::new("xdg-open")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("не удалось открыть путь «{expanded}»: {error}"))?;
+
+    Ok(ActionSummary::open_path(expanded))
+}
+
+fn expand_home_path(raw: &str) -> String {
+    if raw == "~" {
+        return std::env::var("HOME").unwrap_or_else(|_| raw.to_owned());
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    raw.to_owned()
+}
+
+fn looks_like_filesystem_path(value: &str) -> bool {
+    let value = value.trim();
+    value == "~"
+        || value.starts_with('/')
+        || value.starts_with("~/")
+        || value.starts_with("./")
+        || value.starts_with("../")
+}
+
+/// Узнаёт однозначную просьбу открыть папку/файл по пути, например
+/// «открой файлы в папке /» или «открой ~/Downloads».
+fn detect_open_path_request(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let asks_open = ["открой", "открыть", "open", "покажи", "show"]
+        .iter()
+        .any(|verb| lower.contains(verb));
+    if !asks_open {
+        return None;
+    }
+
+    for raw in text.split_whitespace() {
+        let token = raw
+            .trim_matches(['"', '\'', '«', '»', '(', ')', ',', '!', '?', ';'])
+            .trim_end_matches('.');
+        if token.is_empty() {
+            continue;
+        }
+        if token == "~"
+            || token == "/"
+            || token.starts_with('/')
+            || token.starts_with("~/")
+            || token.starts_with("./")
+            || token.starts_with("../")
+        {
+            return Some(expand_home_path(token));
+        }
+    }
+    None
+}
+
 fn search_hint_for_command(command: &str) -> Option<String> {
     let lower = command.trim().to_lowercase();
     if matches!(lower.as_str(), "google" | "гугл" | "search") {
@@ -420,7 +530,6 @@ fn execute_list_apps(apps: &[InstalledApp]) -> Result<ActionSummary, String> {
     ))
 }
 
-
 fn execute_open_url(action: &AgentAction) -> Result<ActionSummary, String> {
     let raw = action
         .url()
@@ -450,11 +559,7 @@ fn normalize_url(raw: &str) -> Result<String, String> {
     ))
 }
 
-fn execute_search(
-    action: &AgentAction,
-    kind: &str,
-    label: &str,
-) -> Result<ActionSummary, String> {
+fn execute_search(action: &AgentAction, kind: &str, label: &str) -> Result<ActionSummary, String> {
     let query = action
         .query()
         .map(str::trim)
@@ -511,6 +616,10 @@ fn fallback_result_for_request(
         });
     }
 
+    if let Some(path) = detect_open_path_request(text) {
+        return Some(open_path_fallback(&path));
+    }
+
     let lower = text.to_lowercase();
     if asks_for_app_list(&lower) {
         let detail = format!(
@@ -541,7 +650,11 @@ fn fallback_result_for_request(
                 actions: vec![ActionSummary::failed(kind, query, error)],
             });
         }
-        let label = if kind == "search_youtube" { "YouTube" } else { "Google" };
+        let label = if kind == "search_youtube" {
+            "YouTube"
+        } else {
+            "Google"
+        };
         return Some(TurnResult {
             reply: format!("Открыл поиск в {label}: {query}"),
             tokens_per_second: None,
@@ -553,6 +666,43 @@ fn fallback_result_for_request(
         });
     }
     None
+}
+
+fn open_path_fallback(path: &str) -> TurnResult {
+    let path_buf = PathBuf::from(path);
+    if !path_buf.exists() {
+        return TurnResult {
+            reply: format!("Не удалось открыть «{path}»: путь не существует."),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::failed(
+                "open_path",
+                path.to_owned(),
+                "путь не существует",
+            )],
+        };
+    }
+    match Command::new("xdg-open")
+        .arg(&path_buf)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => TurnResult {
+            reply: format!("Открыл: {path}"),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::open_path(path.to_owned())],
+        },
+        Err(error) => TurnResult {
+            reply: format!("Не удалось открыть «{path}»: {error}"),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::failed(
+                "open_path",
+                path.to_owned(),
+                error.to_string(),
+            )],
+        },
+    }
 }
 
 fn asks_for_app_list(lower: &str) -> bool {
@@ -719,10 +869,56 @@ mod tests {
 
     #[test]
     fn normalizes_urls_and_detects_app_list_request() {
-        assert_eq!(normalize_url("music.yandex.ru").unwrap(), "https://music.yandex.ru");
+        assert_eq!(
+            normalize_url("music.yandex.ru").unwrap(),
+            "https://music.yandex.ru"
+        );
         assert_eq!(normalize_url("https://ya.ru").unwrap(), "https://ya.ru");
         assert!(normalize_url("не ссылка").is_err());
         assert!(asks_for_app_list("какие программы установлены"));
+    }
+
+    #[test]
+    fn detects_open_path_requests() {
+        assert_eq!(
+            detect_open_path_request("открой файлы в папке /"),
+            Some("/".to_owned())
+        );
+        assert_eq!(
+            detect_open_path_request("открой ~/Downloads"),
+            Some(expand_home_path("~/Downloads"))
+        );
+        assert_eq!(detect_open_path_request("открой настройки"), None);
+    }
+
+    #[test]
+    fn path_query_in_find_apps_points_to_open_path() {
+        let action = AgentAction {
+            action: "find_apps".to_owned(),
+            command: None,
+            target: None,
+            url: None,
+            path: None,
+            query: Some("/".to_owned()),
+            text: None,
+        };
+        let error = execute_find_apps(&action, &[]).unwrap_err();
+        assert!(error.contains("open_path"));
+    }
+
+    #[test]
+    fn missing_path_fails_cleanly() {
+        let action = AgentAction {
+            action: "open_path".to_owned(),
+            command: None,
+            target: None,
+            url: None,
+            path: Some("/definitely/not/existing/zoky-path".to_owned()),
+            query: None,
+            text: None,
+        };
+        let error = execute_open_path(&action).unwrap_err();
+        assert!(error.contains("не существует"));
     }
 
     #[test]
@@ -732,6 +928,7 @@ mod tests {
             command: Some("printf zoky-terminal".to_owned()),
             target: None,
             url: None,
+            path: None,
             query: None,
             text: None,
         };

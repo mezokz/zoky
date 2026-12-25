@@ -76,7 +76,10 @@ pub fn find_exact_app(query: &str, apps: &[InstalledApp]) -> Option<InstalledApp
     apps.iter()
         .find(|app| {
             normalize(&app.command) == normalized
-                || app.aliases.iter().any(|alias| normalize(alias) == normalized)
+                || app
+                    .aliases
+                    .iter()
+                    .any(|alias| normalize(alias) == normalized)
         })
         .cloned()
 }
@@ -103,12 +106,23 @@ pub fn extract_launch_query(text: &str) -> Option<String> {
     let mut value = text.trim().trim_matches(|c: char| {
         c.is_whitespace() || matches!(c, '«' | '»' | '"' | '\'' | '!' | '.' | ',' | '?')
     });
-    value = value.trim_start_matches("пожалуйста").trim_start_matches(',').trim();
+    value = value
+        .trim_start_matches("пожалуйста")
+        .trim_start_matches(',')
+        .trim();
 
     let lower = value.to_lowercase();
     let prefixes = [
-        "запусти", "запустить", "открой", "открыть", "включи", "стартуй", "run", "launch",
-        "start", "open",
+        "запусти",
+        "запустить",
+        "открой",
+        "открыть",
+        "включи",
+        "стартуй",
+        "run",
+        "launch",
+        "start",
+        "open",
     ];
     let mut matched = false;
     for prefix in prefixes {
@@ -251,7 +265,10 @@ fn parse_desktop_file(path: &Path) -> Option<InstalledApp> {
             "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
             _ => {
                 if let Some((field, locale)) = localized_key(key) {
-                    if allowed_locales.iter().any(|allowed| locale_matches(locale, allowed)) {
+                    if allowed_locales
+                        .iter()
+                        .any(|allowed| locale_matches(locale, allowed))
+                    {
                         match field {
                             "Name" | "GenericName" => aliases.push(value.to_owned()),
                             "Keywords" => keywords.extend(split_keywords(value)),
@@ -279,7 +296,10 @@ fn parse_desktop_file(path: &Path) -> Option<InstalledApp> {
     }
     if exec[0] == "env" {
         exec.remove(0);
-        while exec.first().is_some_and(|arg| arg.contains('=') && !arg.contains('/')) {
+        while exec
+            .first()
+            .is_some_and(|arg| arg.contains('=') && !arg.contains('/'))
+        {
             exec.remove(0);
         }
         if exec.is_empty() {
@@ -393,8 +413,7 @@ fn strip_field_codes(value: &str) -> String {
                 Some(next)
                     if matches!(
                         next,
-                        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v'
-                            | 'm'
+                        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'i' | 'c' | 'k' | 'v' | 'm'
                     ) =>
                 {
                     chars.next();
@@ -599,10 +618,7 @@ fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
         for alias in &app_aliases {
             if !variant.is_empty() && alias.contains(variant) {
                 best = best.max(60 + variant.chars().count() as u32);
-            } else if !alias.is_empty()
-                && variant.contains(alias)
-                && alias.chars().count() >= 3
-            {
+            } else if !alias.is_empty() && variant.contains(alias) && alias.chars().count() >= 3 {
                 best = best.max(50 + alias.chars().count() as u32);
             }
         }
@@ -649,7 +665,10 @@ fn stem_normalize(value: &str) -> String {
         .map(|word| {
             let mut chars: Vec<char> = word.chars().collect();
             while chars.len() > 3
-                && matches!(chars.last().copied(), Some('а' | 'я' | 'у' | 'ю' | 'е' | 'и' | 'ы' | 'о' | 'ь' | 'й'))
+                && matches!(
+                    chars.last().copied(),
+                    Some('а' | 'я' | 'у' | 'ю' | 'е' | 'и' | 'ы' | 'о' | 'ь' | 'й')
+                )
             {
                 chars.pop();
             }
@@ -747,7 +766,11 @@ mod tests {
             },
             InstalledApp {
                 name: "Yandex Music".into(),
-                aliases: vec!["Yandex Music".into(), "Яндекс Музыка".into(), "yandexmusic".into()],
+                aliases: vec![
+                    "Yandex Music".into(),
+                    "Яндекс Музыка".into(),
+                    "yandexmusic".into(),
+                ],
                 command: "yandexmusic".into(),
                 description: None,
                 keywords: Vec::new(),

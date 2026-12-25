@@ -67,7 +67,7 @@ impl Brain {
                 Err(_) => {
                     // Ответ не является действием — воспринимаем как финальный текст.
                     return Ok(TurnResult {
-                        reply,
+                        reply: Self::clean_final_text(&reply),
                         tokens_per_second,
                         actions,
                     });
@@ -81,7 +81,7 @@ impl Brain {
             ));
 
             if kind == "final" {
-                let reply = action.text.unwrap_or_default();
+                let reply = Self::clean_final_text(action.text.as_deref().unwrap_or_default());
                 return Ok(TurnResult {
                     reply,
                     tokens_per_second,
@@ -164,38 +164,46 @@ impl Brain {
 
     /// Системный промпт с JSON-схемой доступных действий агента.
     fn system_prompt(context: Option<&str>) -> String {
-        let mut prompt = r#"Ты — ZoKy, локальный AI-агент на Linux. Ты сам ищешь нужные инструменты и выполняешь задачи.
+        let mut prompt = r#"Ты — ZoKy, локальный AI-агент на Linux. Ты сам выполняешь задачи через инструменты.
 Отвечай ТОЛЬКО одним JSON-объектом, без markdown и текста вокруг.
 
-Действия:
-{"action":"find_apps","query":"settings"} — найти установленные приложения по названию/описанию/команде
-{"action":"run_command","command":"systemsettings"} — запустить приложение по точной команде из find_apps
-{"action":"terminal","command":"pactl set-sink-volume @DEFAULT_SINK@ 70%"} — выполнить shell-команду и получить stdout/stderr
+Инструменты:
+{"action":"find_apps","query":"settings"} — найти приложение по названию/описанию/команде
+{"action":"run_command","command":"systemsettings"} — запустить приложение по команде из find_apps
+{"action":"terminal","command":"pactl set-sink-volume @DEFAULT_SINK@ 70%"} — выполнить shell-команду
+{"action":"open_path","path":"/home/user/Downloads"} — открыть папку или файл в файловом менеджере
 {"action":"open_url","url":"https://example.com"} — открыть сайт
-{"action":"search_youtube","query":"новости"} — поиск в YouTube
-{"action":"search_google","query":"новости"} — поиск в Google
+{"action":"search_youtube","query":"новости"} — открыть поиск YouTube
+{"action":"search_google","query":"новости"} — открыть поиск Google
+{"action":"list_apps"} — только если пользователь прямо просит список установленных приложений
 {"action":"final","text":"Краткий ответ."} — ответ пользователю
 
-Правила:
-1. Ты выполняешь задачу сам через инструменты, а не советуешь пользователю команды. Не пиши shell-команду текстом — отправь её в terminal.
-2. Запуск приложения: сначала find_apps с ключевыми словами (русские понятия можно переводить на английский), затем run_command с точной командой из результата. Не выдумывай команды.
-3. Команды терминала (громкость, звук, файлы, процессы, сеть, диагностика): используй terminal. Можно сделать несколько вызовов для проверки, затем final с результатом.
-4. Для громкости подходят pactl/wpctl/amixer. Например: {"action":"terminal","command":"pactl set-sink-volume @DEFAULT_SINK@ 70%"}. Если команда не сработала — проверь вывод и попробуй другой способ.
-5. Не используй list_apps и не перечисляй установленные программы, если пользователь прямо не просит список. Для поиска одного приложения используй find_apps.
-6. final.text — короткий ответ по сути, 1–2 предложения. Не перечисляй программы, файлы и технические детали без просьбы.
-7. Не повторяй уже выполненное действие. После результата инструмента либо вызови следующее действие, либо верни final.
-8. Если пользователь спрашивает «что ты умеешь» — сразу final с кратким описанием возможностей, без вызова инструментов.
-9. КРИТИЧНО: каждый твой ответ — ровно один JSON-объект. Не добавляй markdown, пояснения и слова вроде «Пользователь:» или «Ответ:».
+Как выбирать действие:
+- Открыть приложение: find_apps с простыми ключевыми словами (можно перевести на английский), затем run_command с точной командой из результата. Не выдумывай команды.
+- Открыть папку/файл по пути: сразу open_path с этим путём. Не ищи путь через find_apps.
+- Громкость, звук, процессы, сеть, диагностика: terminal (pactl/wpctl/amixer и т.п.).
+- Поиск в Google/YouTube: search_google/search_youtube. Ты НЕ видишь результаты поиска — не выдумывай, что там найдено; просто сообщи, что открыл поиск.
+- Вопрос или «что ты умеешь»: сразу final, без инструментов.
 
-Примеры формата JSON:
-{"action":"find_apps","query":"settings"}
+Правила:
+1. Не пиши shell-команды текстом — отправляй их в terminal. Не советуй пользователю команды вместо выполнения.
+2. Не используй list_apps и не перечисляй программы без прямой просьбы.
+3. Не повторяй уже выполненное действие. После результата инструмента вызови следующее действие или верни final.
+4. final.text — обычный текст, 1 предложение, без JSON внутри text и без технических деталей. Не придумывай результат, которого не вернул инструмент.
+5. Если инструмент вернул ошибку — не повторяй то же действие; измени действие или честно скажи в final, что не получилось.
+6. КРИТИЧНО: каждый ответ — ровно один JSON-объект. Никаких пояснений, markdown и слов вроде «Ответ:».
+
+Примеры:
+{"action":"find_apps","query":"files"}
+{"action":"run_command","command":"dolphin"}
+{"action":"open_path","path":"/"}
 {"action":"terminal","command":"pactl set-sink-volume @DEFAULT_SINK@ 70%"}
 {"action":"final","text":"Готово."}
 "#
         .to_owned();
 
         if let Some(context) = context.map(str::trim).filter(|value| !value.is_empty()) {
-            prompt.push_str("\nКонтекст запроса: ");
+            prompt.push_str("\nПодсказка: ");
             prompt.push_str(context);
             prompt.push('\n');
         }
@@ -203,25 +211,77 @@ impl Brain {
     }
 
     /// Извлекает AgentAction из ответа модели. Понимает чистый JSON,
-    /// ```json ... ``` и JSON, окружённый поясняющим текстом.
+    /// ```json ... ```, JSON в тексте, HTML-сущности и двойную JSON-кодировку.
     pub(crate) fn extract_agent_action(reply: &str) -> Result<AgentAction, serde_json::Error> {
-        if let Ok(action) = serde_json::from_str::<AgentAction>(reply.trim()) {
+        let cleaned = decode_html_entities(reply.trim());
+        if let Ok(action) = Self::parse_action_value(&cleaned) {
             return Ok(action);
         }
 
-        for block in Self::code_blocks(reply) {
-            if let Ok(action) = serde_json::from_str::<AgentAction>(block.trim()) {
+        for block in Self::code_blocks(&cleaned) {
+            if let Ok(action) = Self::parse_action_value(block.trim()) {
                 return Ok(action);
             }
         }
 
-        for object in Self::brace_objects(reply) {
-            if let Ok(action) = serde_json::from_str::<AgentAction>(object) {
+        for object in Self::brace_objects(&cleaned) {
+            if let Ok(action) = Self::parse_action_value(object) {
                 return Ok(action);
             }
         }
 
-        serde_json::from_str::<AgentAction>(reply)
+        serde_json::from_str::<AgentAction>(&cleaned)
+    }
+
+    fn parse_action_value(text: &str) -> Result<AgentAction, serde_json::Error> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        match value {
+            serde_json::Value::String(inner) => {
+                let inner = decode_html_entities(inner.trim());
+                let action = Self::parse_action_value(&inner)?;
+                Ok(action)
+            }
+            other => serde_json::from_value::<AgentAction>(other),
+        }
+    }
+
+    /// Модель иногда отдаёт HTML-сущности или заворачивает final-JSON внутрь text.
+    /// Возвращаем чистый текст для интерфейса.
+    fn clean_final_text(raw: &str) -> String {
+        let mut text = decode_html_entities(raw.trim());
+        for _ in 0..3 {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                break;
+            };
+            match value {
+                serde_json::Value::String(inner) => {
+                    text = decode_html_entities(inner.trim());
+                }
+                serde_json::Value::Object(_) => {
+                    let Ok(action) = serde_json::from_value::<AgentAction>(value) else {
+                        break;
+                    };
+                    if action.normalized_kind() != "final" {
+                        break;
+                    }
+                    match action.text {
+                        Some(inner) if !inner.trim().is_empty() => {
+                            text = decode_html_entities(inner.trim());
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let Some(unwrapped) = strip_malformed_final_wrapper(&text) {
+            text = decode_html_entities(unwrapped.trim());
+        }
+        text.trim().to_owned()
     }
 
     fn code_blocks(text: &str) -> Vec<&str> {
@@ -313,8 +373,20 @@ impl Brain {
                  Если нужно продолжить — верни следующее действие. Ответь только JSON."
             ),
             "run_command" => format!(
-                "Приложение запущено: {}. Верни final с кратким подтверждением. Ответь только JSON.",
-                summary.title
+                "Приложение уже запущено: {}. Не вызывай run_command повторно. \
+                 Верни final ровно: «Запущено: {}». Ответь только JSON.",
+                summary.title, summary.title
+            ),
+            "open_path" => format!(
+                "Путь уже открыт: {}. Не повторяй open_path. \
+                 Верни final ровно: «Открыл: {}». Ответь только JSON.",
+                summary.title, summary.title
+            ),
+            "search_google" | "search_youtube" => format!(
+                "Страница поиска уже открыта в браузере: {}. Не повторяй search_google/search_youtube. \
+                 Ты не видишь результаты поиска и не должен их выдумывать. \
+                 Верни final ровно: «Открыл поиск: {}». Ответь только JSON.",
+                summary.title, summary.title
             ),
             "list_apps" => format!(
                 "{detail} Если нужен поиск конкретного приложения, используй find_apps. \
@@ -343,6 +415,7 @@ impl Brain {
             "search_youtube" | "search_google" | "search" => {
                 format!("Открыл поиск: {}", summary.title)
             }
+            "open_path" => format!("Открыл: {}", summary.title),
             "open_url" => format!("Открыл ссылку: {}", summary.title),
             _ => summary.title.clone(),
         }
@@ -377,12 +450,25 @@ impl ActionSummary {
         }
     }
 
-    pub fn search(type_: impl Into<String>, title: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn search(
+        type_: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
         Self {
             type_: type_.into(),
             title: title.into(),
             ok: true,
             detail: Some(detail.into()),
+        }
+    }
+
+    pub fn open_path(path: impl Into<String>) -> Self {
+        Self {
+            type_: "open_path".to_owned(),
+            title: path.into(),
+            ok: true,
+            detail: None,
         }
     }
 
@@ -439,6 +525,8 @@ pub struct AgentAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -447,21 +535,19 @@ pub struct AgentAction {
 impl AgentAction {
     /// Приводит названия действий к единому виду и поддерживает синонимы.
     pub fn normalized_kind(&self) -> String {
-        let raw = self
-            .action
-            .trim()
-            .to_lowercase()
-            .replace(['-', ' '], "_");
+        let raw = self.action.trim().to_lowercase().replace(['-', ' '], "_");
         match raw.as_str() {
-            "launch_app" | "launch_application" | "start_app" | "open_app" | "run"
-            | "launch" | "start" | "execute" | "execute_command" | "run_command" => {
-                "run_command".to_owned()
-            }
+            "launch_app" | "launch_application" | "start_app" | "open_app" | "run" | "launch"
+            | "start" | "execute" | "execute_command" | "run_command" => "run_command".to_owned(),
             "find_app" | "find_apps" | "search_app" | "search_apps" | "search_application"
             | "locate_app" | "find_application" => "find_apps".to_owned(),
             "terminal" | "run_terminal" | "shell" | "run_shell" | "bash" | "run_bash"
             | "execute_terminal" | "exec_terminal" => "terminal".to_owned(),
-            "list" | "apps" | "get_apps" | "installed_apps" | "list_installed_apps"
+            "list"
+            | "apps"
+            | "get_apps"
+            | "installed_apps"
+            | "list_installed_apps"
             | "list_apps" => "list_apps".to_owned(),
             "youtube" | "search_yt" | "youtube_search" | "search_youtube" => {
                 "search_youtube".to_owned()
@@ -469,6 +555,8 @@ impl AgentAction {
             "google" | "search" | "search_web" | "web_search" | "google_search"
             | "search_google" => "search_google".to_owned(),
             "open" | "open_link" | "open_url" => "open_url".to_owned(),
+            "open_path" | "open_folder" | "open_directory" | "open_file" | "open_location"
+            | "show_in_folder" => "open_path".to_owned(),
             "answer" | "final" => "final".to_owned(),
             _ => raw,
         }
@@ -482,6 +570,13 @@ impl AgentAction {
         self.url.as_deref().or(self.target.as_deref())
     }
 
+    pub fn path(&self) -> Option<&str> {
+        self.path
+            .as_deref()
+            .or(self.target.as_deref())
+            .or(self.command.as_deref())
+    }
+
     pub fn query(&self) -> Option<&str> {
         self.query
             .as_deref()
@@ -493,6 +588,7 @@ impl AgentAction {
     pub fn signature(&self, kind: &str) -> String {
         let value = match kind {
             "run_command" | "terminal" => self.command(),
+            "open_path" => self.path(),
             "open_url" => self.url(),
             "search_google" | "search_youtube" | "find_apps" => self.query(),
             _ => None,
@@ -517,6 +613,45 @@ pub enum BrainError {
     Llm(#[from] LlmError),
 }
 
+/// Некоторые слабые модели отдают JSON-final внутри text с неэкранированными
+/// кавычками. Достаём текст, чтобы не показывать пользователю сырой JSON.
+fn strip_malformed_final_wrapper(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"action\"") || !trimmed.contains("\"text\"")
+    {
+        return None;
+    }
+    let (_, after_text) = trimmed.split_once("\"text\"")?;
+    let after_colon = after_text.trim_start().strip_prefix(':')?.trim_start();
+    let inner = after_colon.strip_prefix('"')?;
+    let end = inner.rfind("\"}")?;
+    let raw = inner[..end].trim_end_matches('"');
+    Some(raw.replace("\\\"", "\"").replace("\\n", "\n"))
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut text = input.to_owned();
+    // Повторяем, чтобы раскрыть и двойное экранирование вроде &amp;quot;.
+    for _ in 0..3 {
+        let next = text
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&#x22;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&");
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,6 +670,25 @@ mod tests {
         let action = Brain::extract_agent_action(reply).unwrap();
         assert_eq!(action.normalized_kind(), "run_command");
         assert_eq!(action.command(), Some("firefox"));
+    }
+
+    #[test]
+    fn unwraps_escaped_final_and_html_entities() {
+        let raw = "{&quot;action&quot;:&quot;final&quot;,&quot;text&quot;:&quot;Готово&quot;}";
+        let action = Brain::extract_agent_action(raw).unwrap();
+        assert_eq!(action.normalized_kind(), "final");
+        assert_eq!(
+            Brain::clean_final_text(action.text.as_deref().unwrap()),
+            "Готово"
+        );
+
+        let nested =
+            r#"{"action":"final","text":"{\"action\":\"final\",\"text\":\"Поиск открыт\"}"}"#;
+        let action = Brain::extract_agent_action(nested).unwrap();
+        assert_eq!(
+            Brain::clean_final_text(action.text.as_deref().unwrap()),
+            "Поиск открыт"
+        );
     }
 
     #[test]

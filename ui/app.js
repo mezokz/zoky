@@ -333,7 +333,10 @@ function removeTyping() {
 
 const ACTION_LABELS = {
   app: "Запуск приложения",
-  run_command: "Выполнение команды",
+  run_command: "Запуск приложения",
+  find_apps: "Поиск приложений",
+  terminal: "Терминал",
+  open_path: "Открытие папки",
   open_url: "Открытие ссылки",
   list_apps: "Список приложений",
   search: "Поиск в сети",
