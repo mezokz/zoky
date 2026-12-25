@@ -960,6 +960,102 @@ input:focus-visible {
   margin-top: 0;
 }
 
+/* Actions summary under an assistant message */
+
+.actions-summary {
+  align-self: flex-start;
+  max-width: 100%;
+  margin-top: 8px;
+  animation: message-in var(--duration-medium) var(--ease) both;
+}
+
+.actions-summary__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 10px;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease),
+    border-color var(--duration-fast) var(--ease),
+    color var(--duration-fast) var(--ease);
+}
+
+.actions-summary__toggle:hover {
+  background: color-mix(in srgb, #ffffff 6%, transparent);
+  color: var(--color-text);
+  border-color: var(--color-border);
+}
+
+.actions-summary__toggle[aria-expanded="true"] {
+  background: var(--color-elevated);
+  border-color: var(--color-border);
+  color: var(--color-text);
+}
+
+.actions-summary__chevron {
+  flex: none;
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 7px solid currentColor;
+  transition: transform var(--duration-fast) var(--ease);
+}
+
+.actions-summary__toggle[aria-expanded="true"] .actions-summary__chevron {
+  transform: rotate(180deg);
+}
+
+.actions-summary__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--color-hairline);
+  border-top: 0;
+  border-radius: 0 0 10px 10px;
+  background: var(--color-surface);
+}
+
+.actions-summary__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.actions-summary__chip {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, #ffffff 6%, transparent);
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.actions-summary__title {
+  color: var(--color-text);
+}
+
+.actions-summary__detail {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 /* Motion */
 
 @keyframes rise {

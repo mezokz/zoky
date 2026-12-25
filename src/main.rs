@@ -27,7 +27,8 @@ fn main() {
             commands::send_message,
             commands::restart_llm,
             commands::check_llama_server,
-            commands::default_models_dir
+            commands::default_models_dir,
+            commands::open_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZoKy");

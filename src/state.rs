@@ -1,13 +1,18 @@
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
+use zoky_app::apps::{
+    InstalledApp, extract_launch_query, find_best_app, find_exact_app, find_matching_apps,
+    launch_installed_app, list_installed_apps,
+};
 use zoky_app::config::Settings;
-use zoky_app::core::ChatMessage;
+use zoky_app::brain::{ActionSummary, AgentAction};
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
-const MAX_HISTORY_MESSAGES: usize = 20;
+const MAX_AGENT_ITERATIONS: usize = 6;
 
 pub struct AppState {
     settings: RwLock<Settings>,
@@ -15,7 +20,6 @@ pub struct AppState {
     status: Mutex<LlmStatus>,
     server: Mutex<Option<LlamaServer>>,
     lifecycle: AsyncMutex<()>,
-    history: AsyncMutex<Vec<ChatMessage>>,
 }
 
 impl AppState {
@@ -35,7 +39,6 @@ impl AppState {
             status: Mutex::new(status),
             server: Mutex::new(None),
             lifecycle: AsyncMutex::new(()),
-            history: AsyncMutex::new(Vec::new()),
         }
     }
 
@@ -115,17 +118,45 @@ impl AppState {
             LlmClient::new(&base_url, LOCAL_MODEL_ID).map_err(|error| error.to_string())?;
         let brain = Brain::new(client);
 
-        let mut history = self.history.lock().await;
+        // Даём модели общий поиск по установленным приложениям. Конкретное
+        // приложение выбирает сама модель через find_apps/run_command.
+        let apps = list_installed_apps();
+        let agent_context = build_agent_context(text, &apps);
+        let launch_query = extract_launch_query(text);
+        let exact_app = launch_query
+            .as_deref()
+            .and_then(|query| find_exact_app(query, &apps));
+
+        let mut execute_action = |action: &AgentAction| -> Result<ActionSummary, String> {
+            match action.normalized_kind().as_str() {
+                "find_apps" => execute_find_apps(action, &apps),
+                "terminal" => execute_terminal(action),
+                "run_command" => execute_run_command(action, &apps),
+                "list_apps" => execute_list_apps(&apps),
+                "open_url" => execute_open_url(action),
+                "search_google" => execute_search(action, "search_google", "Google"),
+                "search_youtube" => execute_search(action, "search_youtube", "YouTube"),
+                other => Err(format!("Неизвестное действие: {other}")),
+            }
+        };
+
         let result = brain
-            .handle(text, &history)
+            .handle_iterative(
+                text,
+                agent_context.as_deref(),
+                &mut execute_action,
+                MAX_AGENT_ITERATIONS,
+            )
             .await
             .map_err(|error| error.to_string())?;
-        history.push(ChatMessage::user(text));
-        history.push(ChatMessage::assistant(result.reply.clone()));
-        if history.len() > MAX_HISTORY_MESSAGES {
-            let excess = history.len() - MAX_HISTORY_MESSAGES;
-            history.drain(..excess);
-        }
+
+        // Если модель вообще не вызвала действие, но запрос однозначно распознан
+        // (точное имя приложения, поиск, список) — выполняем безопасный fallback.
+        let result = if result.actions.is_empty() {
+            fallback_result_for_request(text, &apps, exact_app.as_ref()).unwrap_or(result)
+        } else {
+            result
+        };
         self.set_status(LlmStatus::Ready {
             base_url,
             tokens_per_second: result.tokens_per_second,
@@ -221,6 +252,376 @@ impl AppState {
     }
 }
 
+
+fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
+    let query = extract_launch_query(text)?;
+    Some(format!(
+        "Пользователь просит открыть/запустить приложение («{query}»). \
+         Если команда не очевидна — найди приложение через find_apps \
+         (ключевые слова можно перевести на английский), затем вызови run_command \
+         с точной командой из результата."
+    ))
+}
+
+fn execute_run_command(
+    action: &AgentAction,
+    apps: &[InstalledApp],
+) -> Result<ActionSummary, String> {
+    let requested = action.command().map(str::trim).unwrap_or_default();
+    if requested.is_empty() {
+        return Err("Не указана команда приложения. Вызови find_apps и выбери команду из результата."
+            .to_owned());
+    }
+
+    // Модель должна передать команду/имя из результата find_apps или list_apps.
+    // Разрешаем точное совпадение, а также общий поиск по метаданным, если модель
+    // назвала приложение чуть иначе.
+    let app = find_exact_app(requested, apps).or_else(|| find_best_app(requested, apps));
+
+    let Some(app) = app else {
+        if let Some(hint) = search_hint_for_command(requested) {
+            return Err(hint);
+        }
+        return Err(format!(
+            "Приложение «{requested}» не найдено. Если это команда терминала — \
+             используй действие terminal. Иначе вызови find_apps с ключевыми словами \
+             и используй точную команду из его результата."
+        ));
+    };
+
+    launch_installed_app(&app)?;
+    Ok(ActionSummary::run_command(
+        app.name.clone(),
+        Some(app.command.clone()),
+    ))
+}
+
+/// Ищет установленные приложения по произвольному запросу модели.
+fn execute_find_apps(action: &AgentAction, apps: &[InstalledApp]) -> Result<ActionSummary, String> {
+    let query = action
+        .query()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Не указан запрос для поиска приложений.".to_owned())?;
+    let matches = find_matching_apps(query, apps);
+    if matches.is_empty() {
+        return Err(format!(
+            "По запросу «{query}» приложения не найдены. Попробуй find_apps с другими \
+             ключевыми словами (например, переведи запрос на английский) или list_apps."
+        ));
+    }
+
+    let detail = matches
+        .iter()
+        .map(|app| {
+            let description = app
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    let mut short: String = value.chars().take(120).collect();
+                    if value.chars().count() > 120 {
+                        short.push('…');
+                    }
+                    format!(" — {short}")
+                })
+                .unwrap_or_default();
+            format!("{} — команда: {}{}", app.name, app.command, description)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(ActionSummary::find_apps(
+        format!("Найдено приложений: {} по запросу «{query}»", matches.len()),
+        detail,
+    ))
+}
+
+/// Выполняет shell-команду через terminal и возвращает вывод модели.
+fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
+    let command = action
+        .command()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Не указана команда терминала.".to_owned())?;
+
+    let output = Command::new("timeout")
+        .args(["15", "sh", "-c", command])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("не удалось выполнить команду: {error}"))?;
+
+    let mut detail = String::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        detail.push_str("stdout:\n");
+        detail.push_str(stdout.trim());
+        detail.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        detail.push_str("stderr:\n");
+        detail.push_str(stderr.trim());
+        detail.push('\n');
+    }
+    if detail.is_empty() {
+        detail.push_str("Команда выполнена без вывода.");
+    }
+    if detail.chars().count() > 1800 {
+        detail = detail.chars().take(1800).collect::<String>() + "…";
+    }
+
+    let code = output.status.code().unwrap_or(-1);
+    if output.status.success() {
+        Ok(ActionSummary::terminal(command.to_owned(), detail))
+    } else if code == 124 {
+        Err(format!(
+            "Команда «{command}» превысила лимит 15 секунд и была остановлена."
+        ))
+    } else {
+        Err(format!(
+            "Команда «{command}» завершилась с кодом {code}. {detail}"
+        ))
+    }
+}
+
+fn search_hint_for_command(command: &str) -> Option<String> {
+    let lower = command.trim().to_lowercase();
+    if matches!(lower.as_str(), "google" | "гугл" | "search") {
+        return Some(
+            "Команда не является приложением. Для поиска в Google используй действие \
+             search_google с query."
+                .to_owned(),
+        );
+    }
+    if matches!(lower.as_str(), "youtube" | "ютуб" | "ютюб") {
+        return Some(
+            "Команда не является приложением. Для поиска в YouTube используй действие \
+             search_youtube с query."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+fn execute_list_apps(apps: &[InstalledApp]) -> Result<ActionSummary, String> {
+    // Не отдаём в чат и в контекст модели весь каталог: для выбора конкретного
+    // приложения есть find_apps. Здесь только короткая сводка.
+    let detail = format!(
+        "Установлено приложений: {}. Для поиска конкретного приложения используй find_apps.",
+        apps.len()
+    );
+    Ok(ActionSummary::list_apps(
+        format!("Установленные приложения: {}", apps.len()),
+        detail,
+    ))
+}
+
+
+fn execute_open_url(action: &AgentAction) -> Result<ActionSummary, String> {
+    let raw = action
+        .url()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "URL не указан. Для поиска используй search_google или search_youtube.".to_owned()
+        })?;
+    let url = normalize_url(raw)?;
+    open_in_browser(&url)?;
+    Ok(ActionSummary::open_url(url))
+}
+
+fn normalize_url(raw: &str) -> Result<String, String> {
+    let value = raw.trim().trim_matches(['<', '>', '"', '\'']);
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        return Err(format!("Некорректный URL: «{raw}»"));
+    }
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return Ok(value.to_owned());
+    }
+    if value.contains('.') {
+        return Ok(format!("https://{value}"));
+    }
+    Err(format!(
+        "Некорректный URL: «{raw}». Укажи полный адрес, например https://example.com"
+    ))
+}
+
+fn execute_search(
+    action: &AgentAction,
+    kind: &str,
+    label: &str,
+) -> Result<ActionSummary, String> {
+    let query = action
+        .query()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Не указан поисковый запрос для {label}"))?;
+    let encoded = urlencode(query);
+    let url = match kind {
+        "search_youtube" => format!("https://www.youtube.com/results?search_query={encoded}"),
+        _ => format!("https://www.google.com/search?q={encoded}"),
+    };
+    open_in_browser(&url)?;
+    Ok(ActionSummary::search(
+        kind,
+        format!("{label}: {query}"),
+        url,
+    ))
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("не удалось открыть ссылку: {error}"))?;
+    Ok(())
+}
+
+fn fallback_result_for_request(
+    text: &str,
+    apps: &[InstalledApp],
+    expected_app: Option<&InstalledApp>,
+) -> Option<TurnResult> {
+    if let Some(app) = expected_app {
+        if let Err(error) = launch_installed_app(app) {
+            return Some(TurnResult {
+                reply: format!("Не удалось запустить «{}»: {error}", app.name),
+                tokens_per_second: None,
+                actions: vec![ActionSummary::failed(
+                    "run_command",
+                    app.name.clone(),
+                    error,
+                )],
+            });
+        }
+        return Some(TurnResult {
+            reply: format!("Готово: {} запущено.", app.name),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::run_command(
+                app.name.clone(),
+                Some(app.command.clone()),
+            )],
+        });
+    }
+
+    let lower = text.to_lowercase();
+    if asks_for_app_list(&lower) {
+        let detail = format!(
+            "Установлено приложений: {}. Назовите нужное — найду его.",
+            apps.len()
+        );
+        return Some(TurnResult {
+            reply: detail.clone(),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::list_apps(
+                format!("Установленные приложения: {}", apps.len()),
+                detail,
+            )],
+        });
+    }
+
+    if let Some((kind, query)) = detect_search_request(&lower) {
+        let encoded = urlencode(&query);
+        let url = if kind == "search_youtube" {
+            format!("https://www.youtube.com/results?search_query={encoded}")
+        } else {
+            format!("https://www.google.com/search?q={encoded}")
+        };
+        if let Err(error) = open_in_browser(&url) {
+            return Some(TurnResult {
+                reply: format!("Не удалось открыть поиск: {error}"),
+                tokens_per_second: None,
+                actions: vec![ActionSummary::failed(kind, query, error)],
+            });
+        }
+        let label = if kind == "search_youtube" { "YouTube" } else { "Google" };
+        return Some(TurnResult {
+            reply: format!("Открыл поиск в {label}: {query}"),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::search(
+                kind,
+                format!("{label}: {query}"),
+                url,
+            )],
+        });
+    }
+    None
+}
+
+fn asks_for_app_list(lower: &str) -> bool {
+    (lower.contains("какие") || lower.contains("список") || lower.contains("что"))
+        && (lower.contains("программ")
+            || lower.contains("приложен")
+            || lower.contains("установлен"))
+}
+
+fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
+    let youtube = lower.contains("ютуб") || lower.contains("youtube");
+    let google = lower.contains("гугл") || lower.contains("google");
+    if !youtube && !google {
+        return None;
+    }
+    let search = lower.contains("найди")
+        || lower.contains("найти")
+        || lower.contains("поищи")
+        || lower.contains("поиск")
+        || lower.contains("search");
+    if !search {
+        return None;
+    }
+
+    const STOP_WORDS: &[&str] = &[
+        "пожалуйста",
+        "найди",
+        "найти",
+        "поищи",
+        "поиск",
+        "search",
+        "ютубе",
+        "ютуб",
+        "youtube",
+        "гугле",
+        "гугл",
+        "google",
+    ];
+    let mut words: Vec<&str> = lower
+        .split_whitespace()
+        .filter(|word| !STOP_WORDS.contains(word))
+        .collect();
+    while matches!(words.first().copied(), Some("в" | "на" | "во")) {
+        words.remove(0);
+    }
+    let query = words.join(" ");
+    if query.trim().is_empty() {
+        return None;
+    }
+    let kind = if youtube {
+        "search_youtube"
+    } else {
+        "search_google"
+    };
+    Some((kind, query.trim().to_owned()))
+}
+
+fn urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn initial_status(settings: &Settings) -> LlmStatus {
     if settings.local.model_path.trim().is_empty() {
         LlmStatus::NotConfigured
@@ -285,4 +686,57 @@ pub struct LlmStatusView {
 pub struct SettingsView {
     pub settings: Settings,
     pub settings_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_cyrillic_query_as_utf8() {
+        assert_eq!(
+            urlencode("новости"),
+            "%D0%BD%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8"
+        );
+        assert_eq!(urlencode("a b"), "a%20b");
+    }
+
+    #[test]
+    fn detects_youtube_and_google_search_requests() {
+        assert_eq!(
+            detect_search_request("найди в ютуб новости"),
+            Some(("search_youtube", "новости".to_owned()))
+        );
+        assert_eq!(
+            detect_search_request("найди в гугл новости"),
+            Some(("search_google", "новости".to_owned()))
+        );
+        assert_eq!(
+            detect_search_request("найди в ютубе смешные видео"),
+            Some(("search_youtube", "смешные видео".to_owned()))
+        );
+    }
+
+    #[test]
+    fn normalizes_urls_and_detects_app_list_request() {
+        assert_eq!(normalize_url("music.yandex.ru").unwrap(), "https://music.yandex.ru");
+        assert_eq!(normalize_url("https://ya.ru").unwrap(), "https://ya.ru");
+        assert!(normalize_url("не ссылка").is_err());
+        assert!(asks_for_app_list("какие программы установлены"));
+    }
+
+    #[test]
+    fn terminal_executes_command_and_returns_output() {
+        let action = AgentAction {
+            action: "terminal".to_owned(),
+            command: Some("printf zoky-terminal".to_owned()),
+            target: None,
+            url: None,
+            query: None,
+            text: None,
+        };
+        let summary = execute_terminal(&action).unwrap();
+        assert_eq!(summary.type_, "terminal");
+        assert!(summary.detail.unwrap().contains("zoky-terminal"));
+    }
 }

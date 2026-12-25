@@ -42,6 +42,7 @@ const statusElement = document.getElementById("status");
 const statusText = document.getElementById("status-text");
 const statusRate = document.getElementById("status-rate");
 const typingTemplate = document.getElementById("typing-template");
+const actionsTemplate = document.getElementById("actions-template");
 
 let statusKind = "not_configured";
 let statusMessage = "Модель не настроена";
@@ -330,6 +331,82 @@ function removeTyping() {
   }
 }
 
+const ACTION_LABELS = {
+  app: "Запуск приложения",
+  run_command: "Выполнение команды",
+  open_url: "Открытие ссылки",
+  list_apps: "Список приложений",
+  search: "Поиск в сети",
+  search_google: "Поиск Google",
+  search_youtube: "Поиск YouTube",
+};
+
+// Ожидаемая форма действия из TurnResult.actions: { type, title, ok, detail? }.
+function actionCategory(action) {
+  if (action && typeof action === "object" && action.type) {
+    return ACTION_LABELS[action.type] ?? String(action.type);
+  }
+  return "Действие";
+}
+
+function actionTitle(action) {
+  if (action && typeof action === "object" && action.title) {
+    return String(action.title);
+  }
+  return "";
+}
+
+function actionDetail(action) {
+  if (action && typeof action === "object" && action.detail) {
+    return String(action.detail);
+  }
+  return "";
+}
+
+function appendActionsSummary(actions) {
+  const fragment = actionsTemplate.content.cloneNode(true);
+  const section = fragment.querySelector(".actions-summary");
+  const toggle = section.querySelector(".actions-summary__toggle");
+  const count = section.querySelector(".actions-summary__count");
+  const list = section.querySelector(".actions-summary__list");
+  const templateItem = list.querySelector("[data-action-template]");
+
+  count.textContent = String(actions.length);
+
+  actions.forEach((action) => {
+    const item = templateItem.cloneNode(true);
+    item.removeAttribute("data-action-template");
+    item.hidden = false;
+
+    const chip = item.querySelector(".actions-summary__chip");
+    const title = item.querySelector(".actions-summary__title");
+    const detail = item.querySelector(".actions-summary__detail");
+
+    chip.textContent = actionCategory(action);
+
+    const titleText = actionTitle(action) || actionDetail(action);
+    title.textContent = titleText;
+
+    const detailText = actionDetail(action);
+    if (detailText && detailText !== titleText) {
+      detail.textContent = detailText;
+      detail.hidden = false;
+    }
+
+    list.append(item);
+  });
+
+  toggle.addEventListener("click", () => {
+    const expanded = toggle.getAttribute("aria-expanded") === "true";
+    toggle.setAttribute("aria-expanded", String(!expanded));
+    list.hidden = expanded;
+  });
+
+  chat.append(section);
+  updateChatState();
+  chat.scrollTop = chat.scrollHeight;
+}
+
 async function sendMessage() {
   const text = messageInput.value.trim();
   if (!text || busy) {
@@ -345,6 +422,9 @@ async function sendMessage() {
     const result = await invoke("send_message", { text });
     removeTyping();
     appendMessage("assistant", result.reply);
+    if (Array.isArray(result.actions) && result.actions.length > 0) {
+      appendActionsSummary(result.actions);
+    }
     await refreshStatus();
   } catch (error) {
     removeTyping();

@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::Arc;
 
 use tauri::State;
@@ -47,4 +48,18 @@ pub async fn default_models_dir() -> Result<String, String> {
 #[tauri::command]
 pub fn check_llama_server() -> bool {
     zoky_app::llama_server_available()
+}
+
+#[tauri::command]
+pub async fn open_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("URL не указан".to_owned());
+    }
+    // xdg-open открывает ссылку в дефолтном браузере пользователя.
+    Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map_err(|error| format!("не удалось открыть ссылку: {error}"))?;
+    Ok(())
 }
