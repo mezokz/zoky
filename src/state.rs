@@ -6,15 +6,24 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 use zoky_app::apps::{
-    InstalledApp, extract_launch_query, find_best_app, find_exact_app, find_matching_apps,
+    InstalledApp, extract_launch_query, find_exact_app, find_matching_apps_with_confidence,
     launch_installed_app, list_installed_apps,
 };
 use zoky_app::brain::{ActionSummary, AgentAction};
 use zoky_app::config::Settings;
+use zoky_app::core::ChatMessage;
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
-const MAX_AGENT_ITERATIONS: usize = 6;
+const MAX_AGENT_ITERATIONS: usize = 8;
 const TIME_COMMAND: &str = "date '+%H:%M %d.%m.%Y'";
+const MAX_CLARIFICATION_MESSAGES: usize = 6;
+
+#[derive(Debug, Clone)]
+struct PendingClarification {
+    /// Короткий фрагмент диалога: исходный запрос, вопрос ассистента и ответы.
+    /// Используется только на следующем ходу и затем очищается.
+    history: Vec<ChatMessage>,
+}
 
 pub struct AppState {
     settings: RwLock<Settings>,
@@ -22,6 +31,7 @@ pub struct AppState {
     status: Mutex<LlmStatus>,
     server: Mutex<Option<LlamaServer>>,
     lifecycle: AsyncMutex<()>,
+    pending_clarification: Mutex<Option<PendingClarification>>,
 }
 
 impl AppState {
@@ -41,6 +51,7 @@ impl AppState {
             status: Mutex::new(status),
             server: Mutex::new(None),
             lifecycle: AsyncMutex::new(()),
+            pending_clarification: Mutex::new(None),
         }
     }
 
@@ -115,32 +126,87 @@ impl AppState {
             return Err("Пустое сообщение".to_owned());
         }
 
-        if let Some(parts) = split_compound_request(text) {
+        let previous = self
+            .pending_clarification
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+
+        let result = if let Some(pending) = previous.as_ref() {
+            // Ответ на уточнение: в модель уходит короткий фрагмент диалога.
+            self.send_message_single(text, &pending.history).await
+        } else if let Some(parts) = split_compound_request(text) {
             let mut combined = TurnResult {
                 reply: String::new(),
                 tokens_per_second: None,
                 actions: Vec::new(),
             };
+            let mut outcome: Result<(), String> = Ok(());
             for part in parts {
-                let mut result = self.send_message_single(&part).await?;
-                if !result.reply.trim().is_empty() {
-                    if !combined.reply.is_empty() {
-                        combined.reply.push(' ');
+                match self.send_message_single(&part, &[]).await {
+                    Ok(mut part_result) => {
+                        if !part_result.reply.trim().is_empty() {
+                            if !combined.reply.is_empty() {
+                                combined.reply.push(' ');
+                            }
+                            combined.reply.push_str(part_result.reply.trim());
+                        }
+                        if part_result.tokens_per_second.is_some() {
+                            combined.tokens_per_second = part_result.tokens_per_second;
+                        }
+                        let asked = asks_for_clarification(&part_result);
+                        combined.actions.append(&mut part_result.actions);
+                        if asked {
+                            break;
+                        }
                     }
-                    combined.reply.push_str(result.reply.trim());
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
                 }
-                if result.tokens_per_second.is_some() {
-                    combined.tokens_per_second = result.tokens_per_second;
-                }
-                combined.actions.append(&mut result.actions);
             }
-            return Ok(combined);
+            outcome.map(|()| combined)
+        } else {
+            self.send_message_single(text, &[]).await
+        };
+
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                // Не теряем уточняющий контекст при временной ошибке модели.
+                if let Some(pending) = previous {
+                    *self
+                        .pending_clarification
+                        .lock()
+                        .unwrap_or_else(|inner| inner.into_inner()) = Some(pending);
+                }
+                return Err(error);
+            }
+        };
+
+        if asks_for_clarification(&result) {
+            let mut history = previous.map(|pending| pending.history).unwrap_or_default();
+            history.push(ChatMessage::user(text));
+            history.push(ChatMessage::assistant(result.reply.trim().to_owned()));
+            if history.len() > MAX_CLARIFICATION_MESSAGES {
+                history = history[history.len() - MAX_CLARIFICATION_MESSAGES..].to_vec();
+            }
+            *self
+                .pending_clarification
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                Some(PendingClarification { history });
         }
 
-        self.send_message_single(text).await
+        Ok(result)
     }
 
-    async fn send_message_single(&self, text: &str) -> Result<TurnResult, String> {
+    async fn send_message_single(
+        &self,
+        text: &str,
+        history: &[ChatMessage],
+    ) -> Result<TurnResult, String> {
         let text = text.trim();
 
         let base_url = self.ready_base_url()?;
@@ -148,10 +214,36 @@ impl AppState {
             LlmClient::new(&base_url, LOCAL_MODEL_ID).map_err(|error| error.to_string())?;
         let brain = Brain::new(client);
 
-        // Даём модели общий поиск по установленным приложениям. Конкретное
-        // приложение выбирает сама модель через find_apps/run_command.
         let apps = list_installed_apps();
+
+        // Простые задачи про дату и Новый год решаем через terminal сразу:
+        // маленькая модель часто путает арифметику дат, а агенту всё равно
+        // нужен точный вывод команды.
+        if history.is_empty()
+            && let Some(result) = direct_date_calculation_result(text)
+        {
+            return Ok(result);
+        }
+
+        // Если просьба открыть приложение неоднозначна, не запускаем случайное
+        // совпадение по описанию, а сразу задаём короткий уточняющий вопрос.
+        if history.is_empty()
+            && let Some(question) = ambiguous_launch_question(text, &apps)
+        {
+            return Ok(clarification_turn(question));
+        }
+
         let agent_context = build_agent_context(text, &apps);
+        let followup_context = (!history.is_empty()).then_some(
+            "Пользователь отвечает на уточняющий вопрос. Используй исходный запрос \
+             из истории и выполни задачу.",
+        );
+        let agent_context = match (followup_context, agent_context) {
+            (Some(prefix), Some(context)) => Some(format!("{prefix} {context}")),
+            (Some(prefix), None) => Some(prefix.to_owned()),
+            (None, context) => context,
+        };
+
         let launch_query = extract_launch_query(text);
         let exact_app = launch_query
             .as_deref()
@@ -174,6 +266,7 @@ impl AppState {
         let result = brain
             .handle_iterative(
                 text,
+                history,
                 agent_context.as_deref(),
                 &mut execute_action,
                 MAX_AGENT_ITERATIONS,
@@ -283,7 +376,7 @@ impl AppState {
     }
 }
 
-fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
+fn build_agent_context(text: &str, apps: &[InstalledApp]) -> Option<String> {
     let lower = text.to_lowercase();
     if let Some((kind, query)) = detect_search_request(&lower) {
         let tool = if kind == "search_youtube" {
@@ -311,6 +404,15 @@ fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
         return Some(format!(
             "Пользователь спрашивает текущее время или дату. Выполни действие {action}. \
              Не отвечай, что не имеешь доступа ко времени."
+        ));
+    }
+
+    if looks_like_date_calculation_task(&lower) {
+        let action = json!({"action": "terminal", "command": "date '+%Y-%m-%d %H:%M %Z'"});
+        return Some(format!(
+            "Пользователь просит дату или расчёт. Сначала выполни действие {action}. \
+             Затем обязательно вычисли точный ответ через terminal (например python3), \
+             не считай в уме и не угадывай. Только после этого верни final."
         ));
     }
 
@@ -356,18 +458,125 @@ fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
     }
 
     let query = extract_launch_query(text)?;
-    let action = json!({"action": "find_apps", "query": query});
+    let matches = find_matching_apps_with_confidence(&query, apps);
+    if apps.is_empty() || matches.iter().any(|item| item.name_match) {
+        let action = json!({"action": "find_apps", "query": query});
+        return Some(format!(
+            "Пользователь просит открыть/запустить приложение («{query}»). \
+             Начни с действия {action}. После результата find_apps следующим отдельным \
+             действием вызови run_command с точной командой из результата. \
+             Не используй kill/pkill и terminal для запуска приложения."
+        ));
+    }
     Some(format!(
-        "Пользователь просит открыть/запустить приложение («{query}»). \
-         Начни с действия {action}. После результата find_apps следующим отдельным \
-         действием вызови run_command с точной командой из результата. \
-         Не объединяй их в shell-команду или пайп. Не используй kill/pkill и terminal \
-         для запуска приложения."
+        "Пользователь просит открыть «{query}». Среди установленных приложений \
+         точного совпадения нет. Если это сайт или сервис — открой его действием \
+         open_url с полным https-адресом. Если адрес неизвестен или это приложение — \
+         верни ask с коротким уточняющим вопросом. Не запускай случайное приложение \
+         через run_command и terminal."
     ))
 }
 
 fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn asks_for_clarification(result: &TurnResult) -> bool {
+    result.actions.iter().any(|action| action.type_ == "ask")
+}
+
+fn clarification_turn(question: String) -> TurnResult {
+    TurnResult {
+        reply: question.clone(),
+        tokens_per_second: None,
+        actions: vec![ActionSummary::ask(question)],
+    }
+}
+
+/// При неоднозначном запуске приложения возвращает короткий вопрос пользователю.
+/// Точное совпадение или единственное уверенное имя приложения вопрос не вызывает.
+fn direct_date_calculation_result(text: &str) -> Option<TurnResult> {
+    let lower = text.to_lowercase();
+    let is_new_year = lower.contains("новый год")
+        || lower.contains("нового года")
+        || lower.contains("новым годом")
+        || lower.contains("до нг");
+    if !is_new_year {
+        return None;
+    }
+    let asks_date = [
+        "когда",
+        "через сколько",
+        "сколько",
+        "сравни",
+        "дата",
+        "дату",
+        "дней",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    if !asks_date {
+        return None;
+    }
+
+    let command = "python3 -c \"import datetime as d; t=d.date.today(); n=d.date(t.year+1,1,1); print(t.strftime('%d.%m.%Y')); print(n.strftime('%d.%m.%Y')); print((n-t).days)\"";
+    let action = AgentAction {
+        action: "terminal".to_owned(),
+        command: Some(command.to_owned()),
+        target: None,
+        url: None,
+        path: None,
+        query: None,
+        text: None,
+    };
+    let summary = execute_terminal(&action).ok()?;
+    let detail = summary.detail.as_deref().unwrap_or_default();
+    let lines = detail
+        .trim_start_matches("stdout:\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if lines.len() < 3 {
+        return None;
+    }
+    let today = lines[0];
+    let new_year = lines[1];
+    let days = lines[2];
+    let reply = if lower.contains("сравни") || lower.contains("сегодняшн") {
+        format!("Сегодня {today}. Новый год — {new_year}, через {days} дн.")
+    } else if lower.contains("через сколько") || lower.contains("сколько") {
+        format!("До Нового года ({new_year}) осталось {days} дн.")
+    } else {
+        format!("Новый год — {new_year}, через {days} дн.")
+    };
+    Some(TurnResult {
+        reply,
+        tokens_per_second: None,
+        actions: vec![summary],
+    })
+}
+
+fn ambiguous_launch_question(text: &str, apps: &[InstalledApp]) -> Option<String> {
+    let query = extract_launch_query(text)?;
+    let matches = find_matching_apps_with_confidence(&query, apps);
+    if matches.is_empty() || matches.iter().any(|item| item.exact_name) {
+        return None;
+    }
+    if matches.len() == 1 && matches[0].name_match {
+        return None;
+    }
+
+    let names = matches
+        .iter()
+        .take(3)
+        .map(|item| format!("«{}»", item.app.name))
+        .collect::<Vec<_>>();
+    if names.len() == 1 {
+        Some(format!("Точного совпадения нет. Открыть {}?", names[0]))
+    } else {
+        Some(format!("Уточните, что открыть: {}?", names.join(" или ")))
+    }
 }
 
 fn extract_percentage(text: &str) -> Option<u32> {
@@ -422,7 +631,12 @@ fn execute_run_command(
                 .to_owned(),
         );
     }
-    let app = exact.or_else(|| find_best_app(requested, apps));
+    // Если точной команды нет, допускаем только единственное уверенное
+    // совпадение по названию. Догадки по описанию не запускаем.
+    let app = exact.or_else(|| {
+        let matches = find_matching_apps_with_confidence(requested, apps);
+        (matches.len() == 1 && matches[0].name_match).then(|| matches[0].app.clone())
+    });
 
     let Some(app) = app else {
         if let Some(hint) = search_hint_for_command(requested) {
@@ -454,40 +668,56 @@ fn execute_find_apps(action: &AgentAction, apps: &[InstalledApp]) -> Result<Acti
             "«{query}» — это путь, а не приложение. Используй действие open_path с path «{query}»."
         ));
     }
-    let matches = find_matching_apps(query, apps);
+    let matches = find_matching_apps_with_confidence(query, apps);
     if matches.is_empty() {
         return Err(format!(
-            "По запросу «{query}» приложения не найдены. Не используй list_apps \
-             и не запускай приложение через terminal. Попробуй другое название \
-             (можно перевести на английский) или честно скажи в final, что приложение не найдено."
+            "По запросу «{query}» приложения не найдены. Если это сайт — используй open_url. \
+             Если приложение неизвестно — верни ask или честно скажи в final, что оно не найдено."
         ));
     }
 
+    let has_exact = matches.iter().any(|item| item.exact_name);
+    let has_name = matches.iter().any(|item| item.name_match);
+    let needs_choice = (!has_exact && matches.len() > 1) || !has_name;
+
     let detail = matches
         .iter()
-        .map(|app| {
+        .map(|item| {
+            let app = &item.app;
+            let confidence = if item.exact_name {
+                "точное совпадение"
+            } else if item.name_match {
+                "похожее название"
+            } else {
+                "только по описанию"
+            };
             let description = app
                 .description
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(|value| {
-                    let mut short: String = value.chars().take(120).collect();
-                    if value.chars().count() > 120 {
+                    let mut short: String = value.chars().take(90).collect();
+                    if value.chars().count() > 90 {
                         short.push('…');
                     }
                     format!(" — {short}")
                 })
                 .unwrap_or_default();
-            format!("{} — команда: {}{}", app.name, app.command, description)
+            format!(
+                "{} — команда: {} — {}{}",
+                app.name, app.command, confidence, description
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
 
-    Ok(ActionSummary::find_apps(
-        format!("Найдено приложений: {} по запросу «{query}»", matches.len()),
-        detail,
-    ))
+    let title = format!("Найдено приложений: {} по запросу «{query}»", matches.len());
+    if needs_choice {
+        Ok(ActionSummary::find_apps_choices(title, detail))
+    } else {
+        Ok(ActionSummary::find_apps(title, detail))
+    }
 }
 
 /// Выполняет shell-команду через terminal и возвращает вывод модели.
@@ -1063,6 +1293,27 @@ fn split_weather_time_request(text: &str) -> Option<Vec<String>> {
     None
 }
 
+fn looks_like_date_calculation_task(lower: &str) -> bool {
+    [
+        "сравни",
+        "через сколько",
+        "сколько дней",
+        "сколько осталось",
+        "новый год",
+        "посчитай",
+        "разниц",
+        "когда ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        && (lower.contains("дат")
+            || lower.contains("время")
+            || lower.contains("год")
+            || lower.contains("дн")
+            || lower.contains("час")
+            || lower.contains("месяц"))
+}
+
 fn looks_like_time_request(text: &str) -> bool {
     let lower = text.to_lowercase();
     let compact = lower
@@ -1089,6 +1340,28 @@ fn looks_like_time_request(text: &str) -> bool {
         || lower.contains("в течение")
         || lower.contains("время ожидания")
     {
+        return false;
+    }
+    // Сложные задачи с датами и расчётами должен решать агент через terminal,
+    // а не готовый шаблон «показать текущее время».
+    if [
+        "сравни",
+        "когда",
+        "через сколько",
+        "новый год",
+        "посчитай",
+        "разниц",
+        "сколько дней",
+        "сколько осталось",
+        "до ",
+        "после ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    if lower.split_whitespace().count() > 6 {
         return false;
     }
     let asks = [
@@ -1369,6 +1642,74 @@ mod tests {
         assert!(looks_like_time_request("Время"));
         assert!(looks_like_time_request("сколько время"));
         assert!(!looks_like_time_request("во время работы"));
+    }
+
+    #[test]
+    fn complex_date_questions_are_left_to_terminal_agent() {
+        assert!(!looks_like_time_request(
+            "сравни сегодняшнюю дату и когда новый год. скажи когда новый год"
+        ));
+        assert!(!looks_like_time_request("когда новый год через сколько"));
+        assert!(looks_like_time_request("какая сегодня дата"));
+    }
+
+    #[test]
+    fn date_calculation_uses_terminal_output() {
+        let result =
+            direct_date_calculation_result("сравни сегодняшнюю дату и когда новый год").unwrap();
+        assert_eq!(result.actions.len(), 1);
+        assert_eq!(result.actions[0].type_, "terminal");
+        assert!(result.reply.contains("Новый год"));
+        assert!(result.reply.contains("Сегодня"));
+        assert!(result.reply.contains("дн."));
+    }
+
+    #[test]
+    fn ambiguous_app_launch_asks_instead_of_guessing() {
+        let apps = vec![
+            InstalledApp {
+                name: "Manage Printing".into(),
+                aliases: vec![
+                    "Manage Printing".into(),
+                    "Настройка печати".into(),
+                    "cups".into(),
+                ],
+                command: "cups".into(),
+                description: Some("Настройка CUPS".into()),
+                keywords: Vec::new(),
+                exec: vec!["xdg-open".into(), "http://localhost:631/".into()],
+                desktop_file: PathBuf::from("cups.desktop"),
+            },
+            InstalledApp {
+                name: "Громкость".into(),
+                aliases: vec!["Громкость".into(), "pavucontrol".into()],
+                command: "pavucontrol".into(),
+                description: Some("Настройка уровня громкости".into()),
+                keywords: Vec::new(),
+                exec: vec!["pavucontrol".into()],
+                desktop_file: PathBuf::from("pavucontrol.desktop"),
+            },
+        ];
+        let question = ambiguous_launch_question("Открой настройки", &apps).unwrap();
+        assert!(question.contains("Уточните"));
+        assert!(ambiguous_launch_question("запусти cups", &apps).is_none());
+    }
+
+    #[test]
+    fn website_like_launch_uses_agent_instead_of_forced_find_apps() {
+        let apps = vec![InstalledApp {
+            name: "Firefox".into(),
+            aliases: vec!["Firefox".into(), "firefox".into()],
+            command: "firefox".into(),
+            description: None,
+            keywords: Vec::new(),
+            exec: vec!["firefox".into()],
+            desktop_file: PathBuf::from("firefox.desktop"),
+        }];
+        let context = build_agent_context("Открой ютуб", &apps).unwrap();
+        assert!(context.contains("open_url"));
+        assert!(context.contains("ask"));
+        assert!(!context.contains("\"action\":\"find_apps\""));
     }
 
     #[test]

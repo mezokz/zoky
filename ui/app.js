@@ -331,25 +331,28 @@ function removeTyping() {
   }
 }
 
-const ACTION_LABELS = {
-  app: "Запуск приложения",
-  run_command: "Запуск приложения",
-  find_apps: "Поиск приложений",
-  terminal: "Терминал",
-  open_path: "Открытие папки",
-  open_url: "Открытие ссылки",
-  list_apps: "Список приложений",
-  search: "Поиск в сети",
-  search_google: "Поиск Google",
-  search_youtube: "Поиск YouTube",
+const ACTION_META = {
+  app: { label: "Запуск приложения", icon: "▶" },
+  run_command: { label: "Запуск приложения", icon: "▶" },
+  find_apps: { label: "Поиск приложения", icon: "⌕" },
+  terminal: { label: "Терминал", icon: ">_" },
+  open_path: { label: "Открыть путь", icon: "↗" },
+  open_url: { label: "Открыть ссылку", icon: "↗" },
+  list_apps: { label: "Приложения", icon: "☰" },
+  search: { label: "Поиск в сети", icon: "⌕" },
+  search_google: { label: "Google", icon: "⌕" },
+  search_youtube: { label: "YouTube", icon: "⌕" },
+  ask: { label: "Уточнение", icon: "?" },
+  final: { label: "Ответ", icon: "✓" },
 };
 
-// Ожидаемая форма действия из TurnResult.actions: { type, title, ok, detail? }.
+function actionMeta(action) {
+  const type = action && typeof action === "object" ? String(action.type ?? "") : "";
+  return ACTION_META[type] ?? { label: type || "Действие", icon: "•" };
+}
+
 function actionCategory(action) {
-  if (action && typeof action === "object" && action.type) {
-    return ACTION_LABELS[action.type] ?? String(action.type);
-  }
-  return "Действие";
+  return actionMeta(action).label;
 }
 
 function actionTitle(action) {
@@ -360,10 +363,17 @@ function actionTitle(action) {
 }
 
 function actionDetail(action) {
-  if (action && typeof action === "object" && action.detail) {
-    return String(action.detail);
+  if (!action || typeof action !== "object" || !action.detail) {
+    return "";
   }
-  return "";
+  let detail = String(action.detail);
+  if (action.type === "terminal") {
+    detail = detail
+      .replace(/^stdout:\n/, "")
+      .replace(/\nstderr:\n/g, "\n\nstderr:\n")
+      .trim();
+  }
+  return detail;
 }
 
 function appendActionsSummary(actions) {
@@ -380,15 +390,33 @@ function appendActionsSummary(actions) {
     const item = templateItem.cloneNode(true);
     item.removeAttribute("data-action-template");
     item.hidden = false;
+    item.dataset.kind = action && action.type ? String(action.type) : "unknown";
 
+    const icon = item.querySelector(".actions-summary__icon");
     const chip = item.querySelector(".actions-summary__chip");
+    const status = item.querySelector(".actions-summary__status");
     const title = item.querySelector(".actions-summary__title");
     const detail = item.querySelector(".actions-summary__detail");
+    const meta = actionMeta(action);
 
-    chip.textContent = actionCategory(action);
+    icon.textContent = meta.icon;
+    chip.textContent = meta.label;
+
+    if (action && action.ok === false) {
+      item.classList.add("is-error");
+      status.textContent = "ошибка";
+      status.hidden = false;
+    } else if (action && action.needs_choice) {
+      item.classList.add("needs-choice");
+      status.textContent = "нужно уточнить";
+      status.hidden = false;
+    }
 
     const titleText = actionTitle(action) || actionDetail(action);
     title.textContent = titleText;
+    if (action && (action.type === "terminal" || action.type === "run_command")) {
+      title.classList.add("actions-summary__title--code");
+    }
 
     const detailText = actionDetail(action);
     if (detailText && detailText !== titleText) {

@@ -290,15 +290,19 @@
     </template>
 
     <template id="actions-template">
-      <section class="actions-summary" aria-label="Сводка действий">
+      <section class="actions-summary" aria-label="Инструменты агента">
         <button class="actions-summary__toggle" type="button" aria-expanded="false">
-          <span class="actions-summary__label">Действия: <span class="actions-summary__count">0</span></span>
+          <span class="actions-summary__label">Инструменты: <span class="actions-summary__count">0</span></span>
           <span class="actions-summary__chevron" aria-hidden="true"></span>
         </button>
         <ul class="actions-summary__list" hidden>
           <li class="actions-summary__item" data-action-template hidden>
-            <span class="actions-summary__chip"></span>
+            <span class="actions-summary__icon" aria-hidden="true"></span>
             <div class="actions-summary__body">
+              <div class="actions-summary__head">
+                <span class="actions-summary__chip"></span>
+                <span class="actions-summary__status" hidden></span>
+              </div>
               <span class="actions-summary__title"></span>
               <span class="actions-summary__detail" hidden></span>
             </div>

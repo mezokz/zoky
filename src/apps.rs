@@ -30,6 +30,16 @@ impl InstalledApp {
     }
 }
 
+/// Результат поиска приложения с оценкой надёжности совпадения.
+#[derive(Debug, Clone)]
+pub struct AppMatch {
+    pub app: InstalledApp,
+    /// Название или команда полностью совпали с запросом.
+    pub exact_name: bool,
+    /// Совпадение найдено по названию/команде, а не только по описанию.
+    pub name_match: bool,
+}
+
 /// Сканирует стандартные каталоги .desktop и возвращает приложения без дублей.
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     let mut files = Vec::new();
@@ -91,18 +101,44 @@ pub fn find_exact_app(query: &str, apps: &[InstalledApp]) -> Option<InstalledApp
 /// Возвращает несколько наиболее подходящих приложений для поиска агентом.
 /// Это общий поиск по метаданным .desktop, без заранее заданного словаря приложений.
 pub fn find_matching_apps(query: &str, apps: &[InstalledApp]) -> Vec<InstalledApp> {
-    let query = query_terms(query);
-    if query.is_empty() {
+    find_matching_apps_with_confidence(query, apps)
+        .into_iter()
+        .map(|item| item.app)
+        .collect()
+}
+
+/// То же, что [find_matching_apps], но с признаками точного и именного совпадения.
+/// Нужно агенту, чтобы отличить надёжный выбор от догадки по описанию.
+pub fn find_matching_apps_with_confidence(query: &str, apps: &[InstalledApp]) -> Vec<AppMatch> {
+    let terms = query_terms(query);
+    if terms.is_empty() {
         return Vec::new();
     }
+    let normalized_query = normalize(query);
 
-    let mut scored: Vec<(u32, InstalledApp)> = apps
+    let mut scored: Vec<(u32, AppMatch)> = apps
         .iter()
-        .map(|app| (score_app(app, &query), app.clone()))
+        .map(|app| {
+            let (score, name_match) = score_app_with_confidence(app, &terms);
+            let exact_name = app
+                .aliases
+                .iter()
+                .map(|alias| normalize(alias))
+                .chain(std::iter::once(normalize(&app.command)))
+                .any(|alias| !normalized_query.is_empty() && alias == normalized_query);
+            (
+                score,
+                AppMatch {
+                    app: app.clone(),
+                    exact_name,
+                    name_match,
+                },
+            )
+        })
         .filter(|(score, _)| *score > 0)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    scored.into_iter().take(5).map(|(_, app)| app).collect()
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.app.name.cmp(&b.1.app.name)));
+    scored.into_iter().take(5).map(|(_, item)| item).collect()
 }
 
 /// Достаёт название приложения из фразы «запусти ...», «открой ...», «launch ...».
@@ -325,7 +361,14 @@ fn parse_desktop_file(path: &Path) -> Option<InstalledApp> {
         .unwrap_or(program)
         .to_owned();
 
+    let desktop_stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_owned);
+
     // flatpak/snap: для выбора агентом используем идентификатор приложения.
+    // Универсальные launcher-команды вроде xdg-open не уникальны, поэтому
+    // берём имя desktop-файла: иначе агент может запустить не то приложение.
     let command = if basename == "flatpak" {
         exec.iter()
             .find_map(|arg| arg.strip_prefix("--command=").map(str::to_owned))
@@ -338,6 +381,11 @@ fn parse_desktop_file(path: &Path) -> Option<InstalledApp> {
             .unwrap_or_else(|| basename.clone())
     } else if basename == "snap" && exec.get(1).is_some() {
         exec[1].clone()
+    } else if matches!(
+        basename.as_str(),
+        "xdg-open" | "gio" | "kde-open" | "kioclient" | "kioclient5" | "sh" | "bash"
+    ) {
+        desktop_stem.clone().unwrap_or_else(|| basename.clone())
     } else {
         basename
     };
@@ -345,8 +393,8 @@ fn parse_desktop_file(path: &Path) -> Option<InstalledApp> {
     let mut all_aliases = aliases;
     all_aliases.push(name.clone());
     all_aliases.push(command.clone());
-    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-        all_aliases.push(stem.to_owned());
+    if let Some(stem) = desktop_stem {
+        all_aliases.push(stem);
     }
     let aliases = dedupe_aliases(all_aliases);
 
@@ -605,7 +653,12 @@ fn extra_terms(app: &InstalledApp) -> Vec<String> {
 }
 
 fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
+    score_app_with_confidence(app, query_terms).0
+}
+
+fn score_app_with_confidence(app: &InstalledApp, query_terms: &[String]) -> (u32, bool) {
     let mut best = 0u32;
+    let mut alias_best = 0u32;
     let app_aliases: Vec<String> = app
         .aliases
         .iter()
@@ -621,26 +674,27 @@ fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
     // Совпадения по имени/команде всегда важнее совпадений по описанию.
     for variant in query_terms {
         if app_aliases.iter().any(|alias| alias == variant) {
-            best = best.max(100);
+            alias_best = alias_best.max(100);
         }
         if stemmed_aliases.iter().any(|alias| alias == variant) {
-            best = best.max(90);
+            alias_best = alias_best.max(90);
         }
         for alias in &app_aliases {
             if !variant.is_empty() && alias.contains(variant) {
-                best = best.max(60 + variant.chars().count() as u32);
+                alias_best = alias_best.max(60 + variant.chars().count() as u32);
             } else if !alias.is_empty() && variant.contains(alias) && alias.chars().count() >= 3 {
-                best = best.max(50 + alias.chars().count() as u32);
+                alias_best = alias_best.max(50 + alias.chars().count() as u32);
             } else if fuzzy_term_match(variant, alias) {
-                best = best.max(45 + variant.chars().count() as u32);
+                alias_best = alias_best.max(45 + variant.chars().count() as u32);
             }
         }
     }
 
     let command = normalize(&app.command);
     if query_terms.iter().any(|term| term == &command) {
-        best = best.max(120);
+        alias_best = alias_best.max(120);
     }
+    best = best.max(alias_best);
 
     let names = name_terms(app);
     let extras = extra_terms(app);
@@ -658,7 +712,7 @@ fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
     }
     best = best.max(name_matches * 20 + extra_matches * 6);
 
-    best
+    (best, alias_best > 0 || name_matches > 0)
 }
 
 /// Допускает одну опечатку/разницу транслитерации в длинных словах:
@@ -884,5 +938,26 @@ mod tests {
         let matches = find_matching_apps("settings", &apps);
         assert_eq!(matches[0].command, "systemsettings");
         assert!(find_matching_apps("настройки", &apps).is_empty());
+    }
+
+    #[test]
+    fn reports_app_match_confidence_and_unique_generic_commands() {
+        let dir = std::env::temp_dir().join(format!("zoky-apps-conf-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cups.desktop");
+        fs::write(
+            &file,
+            "[Desktop Entry]\nType=Application\nName=Manage Printing\nName[ru]=Настройка печати\nComment[ru]=Настройка CUPS\nExec=xdg-open http://localhost:631/\n",
+        )
+        .unwrap();
+        let app = parse_desktop_file(&file).unwrap();
+        assert_eq!(app.command, "cups");
+
+        let apps = vec![app];
+        assert!(find_matching_apps_with_confidence("настройки", &apps)[0].name_match);
+        let weak = find_matching_apps_with_confidence("печать", &apps);
+        assert!(!weak.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

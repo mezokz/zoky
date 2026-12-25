@@ -6,7 +6,8 @@ pub mod llm;
 pub mod server;
 
 pub use apps::{
-    InstalledApp, find_best_app, find_matching_apps, launch_installed_app, list_installed_apps,
+    AppMatch, InstalledApp, find_best_app, find_matching_apps, find_matching_apps_with_confidence,
+    launch_installed_app, list_installed_apps,
 };
 pub use brain::{ActionSummary, AgentAction, Brain, BrainError, TurnResult};
 pub use llm::{LlmClient, LlmError};

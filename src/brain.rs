@@ -37,6 +37,7 @@ impl Brain {
     pub async fn handle_iterative<F>(
         &self,
         request: &str,
+        history: &[ChatMessage],
         context: Option<&str>,
         mut execute_action: F,
         max_iterations: usize,
@@ -44,11 +45,12 @@ impl Brain {
     where
         F: FnMut(&AgentAction) -> Result<ActionSummary, String>,
     {
-        // История чата намеренно не передаётся: каждый запрос независим.
-        // Внутри одного запроса сообщения агентного цикла сохраняются.
-        let mut messages = Vec::with_capacity(3);
+        // Обычно история пуста. Она передаётся только как короткий фрагмент
+        // уточняющего диалога и очищается после разрешения неоднозначности.
+        let mut messages = Vec::with_capacity(3 + history.len());
         // System-сообщение всегда должно быть первым.
         messages.push(ChatMessage::system(Self::system_prompt(context)));
+        messages.extend(history.iter().cloned());
         messages.push(ChatMessage::user(request));
 
         let mut actions: Vec<ActionSummary> = Vec::new();
@@ -57,6 +59,8 @@ impl Brain {
         let mut last_signature: Option<String> = None;
         let mut last_summary: Option<ActionSummary> = None;
         let mut compound_nudges = 0usize;
+        let mut terminal_nudges = 0usize;
+        let terminal_task = request_needs_terminal_calculation(request);
 
         for _ in 0..max_iterations {
             let (reply, rate) = self.complete_and_rate(&messages).await?;
@@ -80,6 +84,29 @@ impl Brain {
             messages.push(ChatMessage::assistant(
                 serde_json::to_string(&action).unwrap_or_else(|_| reply.clone()),
             ));
+
+            if kind == "ask" {
+                let raw = action
+                    .text
+                    .as_deref()
+                    .or_else(|| action.query())
+                    .unwrap_or_default();
+                let question = Self::clean_final_text(raw);
+                if question.is_empty() {
+                    messages.push(ChatMessage::user(
+                        "В ask нужно передать короткий вопрос в поле text. Ответь только JSON."
+                            .to_owned(),
+                    ));
+                    continue;
+                }
+                let summary = ActionSummary::ask(question.clone());
+                actions.push(summary);
+                return Ok(TurnResult {
+                    reply: question,
+                    tokens_per_second,
+                    actions,
+                });
+            }
 
             if kind == "final" {
                 // Слабая модель часто завершается после первого действия в
@@ -111,6 +138,35 @@ impl Brain {
                     && last.type_ == "find_apps"
                 {
                     reply = format!("Приложение «{}» не найдено.", last.title);
+                }
+                // Для задач с датами и расчётами не принимаем ответ без
+                // терминала или после одной лишь команды date: просим модель
+                // получить точный результат через terminal/python3.
+                if terminal_task && terminal_nudges < 2 {
+                    let terminal_actions = actions
+                        .iter()
+                        .filter(|item| item.ok && item.type_ == "terminal")
+                        .collect::<Vec<_>>();
+                    let only_date_probe = terminal_actions.len() == 1
+                        && terminal_actions[0].title.trim().starts_with("date")
+                        && !terminal_actions[0].title.contains("python");
+                    if terminal_actions.is_empty() || only_date_probe {
+                        terminal_nudges += 1;
+                        messages.push(ChatMessage::user(
+                            "Для этой задачи нужен точный результат из терминала. \
+                             Вызови terminal с python3, который сам получит текущую дату и \
+                             вычислит ответ. Не считай в уме. Ответь только JSON."
+                                .to_owned(),
+                        ));
+                        continue;
+                    }
+                }
+                // Модель может переспросить обычным текстом, а не через ask.
+                // Если действий ещё не было, сохраняем такой вопрос как
+                // уточнение, чтобы следующий ответ попал в короткую историю.
+                if actions.is_empty() && Self::looks_like_clarifying_question(&reply) {
+                    let summary = ActionSummary::ask(reply.clone());
+                    actions.push(summary);
                 }
                 return Ok(TurnResult {
                     reply,
@@ -229,59 +285,72 @@ impl Brain {
         verbs.iter().filter(|verb| lower.contains(**verb)).count() >= 2
     }
 
-    /// Системный промпт с JSON-схемой доступных действий агента.
+    /// Компактный системный промпт для небольшой локальной модели.
     fn system_prompt(context: Option<&str>) -> String {
-        let mut prompt = r#"Ты — ZoKy, локальный AI-агент на Linux. Ты сам выполняешь задачи через инструменты.
-Отвечай ТОЛЬКО одним JSON-объектом, без markdown и текста вокруг.
+        let mut prompt = r#"Ты ZoKy — локальный AI-агент на Linux. Ты выполняешь задачи по шагам через инструменты.
+Каждый ответ — ровно один JSON-объект без markdown и текста вокруг.
 
-Поля JSON-действия:
-- action: имя действия (обязательно)
-- find_apps: query — название приложения
-- run_command: command — точная команда приложения из find_apps
-- terminal: command — shell-команда
-- open_path: path — путь к папке/файлу
-- open_url: url — адрес сайта
-- search_youtube / search_google: query — поисковый запрос
-- list_apps: без дополнительных полей
-- final: text — краткий ответ пользователю
+ПОЛЕ action — инструмент:
+- terminal — поле command: выполнить shell-команду и получить stdout/stderr/код.
+- find_apps — поле query: найти установленное приложение.
+- run_command — поле command: запустить приложение точной командой из find_apps.
+- open_path — поле path: открыть файл или папку.
+- open_url — поле url: открыть сайт.
+- search_google — поле query: открыть поиск Google.
+- search_youtube — поле query: открыть поиск YouTube.
+- list_apps — без дополнительных полей.
+- ask — поле text: задать пользователю один короткий уточняющий вопрос.
+- final — поле text: завершить и дать короткий ответ.
 
-Как выбирать действие:
-- Несколько задач в одном запросе — выполни ВСЕ по очереди, не завершайся после первой.
-- Открыть приложение: сначала find_apps, затем run_command с точной командой из результата.
-- Открыть папку/файл по пути: open_path.
-- Консоль, процессы, службы, громкость, сеть, файлы, диагностика: terminal.
-- Поиск в Google/YouTube: search_google/search_youtube (результаты поиска ты не видишь — не выдумывай их).
-- Погода: search_google с запросом погоды.
-- Текущее время/дата: terminal с командой date; не говори, что не имеешь доступа ко времени.
-- Обычный вопрос или «что умеешь»: final без инструментов.
+ПРАВИЛА:
+1. Один шаг — одно действие. После результата инструмента реши: нужен ещё инструмент или final.
+2. Не выдумывай даты, числа, имена, вывод команд и результаты. Для реальных данных используй terminal и опирайся на его вывод.
+3. Для времени, дат, вычислений, файлов, процессов, служб и диагностики используй terminal. Можно вызывать его несколько раз, пока данных не хватит.
+4. Если запрос неоднозначен, не хватает параметра или подходят несколько приложений — вызови ask с одним коротким вопросом. Не угадывай.
+5. Приложение: find_apps → run_command с точной командой из результата. Shell-команды и пайпы — только terminal.
+6. Сайт или сервис: open_url. Если адрес неизвестен — ask.
+7. Процессы: сначала pgrep/ps, затем отдельным действием pkill/kill. Службы: systemctl. Не убивай PID 1.
+8. Если инструмент вернул ошибку — не повторяй то же действие; исправь команду или верни final с честным ответом.
+9. final.text — одно короткое предложение, без JSON и технических деталей. Не повторяй уже выполненное действие.
 
-Как работать с консолью:
-- Сам подбирай shell-команду под задачу и смотри её вывод. Если не знаешь точное имя — сначала выполни диагностику: ps, pgrep, systemctl status, ls, which.
-- Процессы: сначала только `pgrep -af "имя"` или `ps -eo pid,comm,args | grep -i "имя"`, затем отдельным вызовом `pkill -f "имя"` или `kill PID`.
-- Службы: `systemctl --user status name`, `systemctl --user stop name`. Не убивай systemd/PID 1.
-- Громкость: pactl/wpctl/amixer.
-- Используй данные из запроса пользователя и вывод инструментов; не копируй команды из подсказок, если они не относятся к задаче.
-- terminal возвращает stdout/stderr и код ошибки. Если команда не сработала — исправь её по выводу.
-
-Правила:
-1. run_command ТОЛЬКО запускает приложение и принимает одну команду из find_apps. Никаких пайпов, grep, awk, xargs, kill, pkill, find_apps или run_command внутри run_command.
-2. Любые shell-команды и пайпы — только через terminal.
-3. Не используй list_apps и не перечисляй программы без прямой просьбы.
-4. Не повторяй уже выполненное действие. После результата инструмента вызови следующее действие или верни final.
-5. final.text — обычный текст, 1 предложение, без JSON и технических деталей. Не придумывай результат, которого не вернул инструмент.
-6. Если инструмент вернул ошибку — не повторяй то же действие; измени действие или честно скажи в final, что не получилось.
-7. КРИТИЧНО: каждый ответ — ровно один JSON-объект с полем action. Никаких пояснений, markdown и слов вроде «Ответ:».
-
-Значения полей бери из запроса и подсказки. Не пиши вместо них шаблонные фразы вроде «имя_действия» или «команда».
+Значения полей бери из запроса и результатов инструментов. Не пиши вместо них шаблонные слова.
 "#
         .to_owned();
 
+        if let Some(now) = current_datetime_hint() {
+            prompt.push_str("\nСейчас в системе: ");
+            prompt.push_str(&now);
+            prompt.push('\n');
+        }
         if let Some(context) = context.map(str::trim).filter(|value| !value.is_empty()) {
-            prompt.push_str("\nПодсказка: ");
+            prompt.push_str("Подсказка: ");
             prompt.push_str(context);
             prompt.push('\n');
         }
         prompt
+    }
+
+    fn looks_like_clarifying_question(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.ends_with('?') {
+            return true;
+        }
+        let lower = trimmed.to_lowercase();
+        [
+            "уточни",
+            "какой ",
+            "какое ",
+            "какая ",
+            "какие ",
+            "что именно",
+            "как именно",
+            "вы имели в виду",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
     }
 
     /// Извлекает AgentAction из ответа модели. Понимает чистый JSON,
@@ -454,8 +523,8 @@ impl Brain {
 
     fn tool_result_text(kind: &str, summary: &ActionSummary) -> String {
         let detail = summary.detail.as_deref().unwrap_or_default();
-        let detail = if detail.chars().count() > 1800 {
-            let mut truncated: String = detail.chars().take(1800).collect();
+        let detail = if detail.chars().count() > 1400 {
+            let mut truncated: String = detail.chars().take(1400).collect();
             truncated.push('…');
             truncated
         } else {
@@ -463,15 +532,18 @@ impl Brain {
         };
         if !summary.ok {
             return format!(
-                "Ошибка действия {kind}: {}. \
-                 Посмотри текст ошибки, при необходимости сначала выполни диагностическую команду \
-                 (ps/pgrep/systemctl status/ls/which), затем исправь действие. \
-                 Или верни final с честным кратким ответом. Ответь только JSON.",
-                summary.detail.as_deref().unwrap_or("неизвестная ошибка")
+                "ОШИБКА {kind}: {detail}\nИсправь действие или верни final с честным ответом. Ответь только JSON."
             );
         }
         match kind {
             "find_apps" => {
+                if summary.needs_choice {
+                    return format!(
+                        "find_apps: точного совпадения нет. Не запускай приложение наугад. \
+                         Вызови ask с одним коротким вопросом и предложи варианты из списка:\n{detail}\n\
+                         Ответь только JSON."
+                    );
+                }
                 let suggested = detail
                     .lines()
                     .next()
@@ -482,52 +554,46 @@ impl Brain {
                 let next = suggested
                     .map(|command| {
                         format!(
-                            "Следующее действие для запуска лучшего совпадения: \
-                             {{\"action\":\"run_command\",\"command\":\"{command}\"}}. \
-                             Не используй kill/pkill и terminal для запуска приложения."
+                            "Следующее действие: {{\"action\":\"run_command\",\"command\":\"{command}\"}}. \
+                             Если не уверен в выборе — используй ask."
                         )
                     })
                     .unwrap_or_else(|| {
-                        "Выбери подходящее приложение и вызови run_command с точной командой \
-                         из результата. Не используй kill/pkill для запуска."
+                        "Выбери приложение и вызови run_command с его command. Если не уверен — ask."
                             .to_owned()
                     });
-                format!(
-                    "Результат find_apps:\n{detail}\n\n{next}\n\
-                     Не повторяй find_apps с тем же запросом. Ответь только JSON."
-                )
+                format!("find_apps результат:\n{detail}\n\n{next}\nОтветь только JSON.")
             }
             "terminal" => format!(
-                "Вывод терминала:\n{detail}\n\n\
-                 Если задача выполнена — верни final с кратким результатом. \
-                 Если нужно продолжить — верни следующее действие. Ответь только JSON."
+                "terminal результат:\n{detail}\n\n\
+                 Если данных достаточно — верни final с кратким ответом. \
+                 Если нужно продолжить — вызови следующий инструмент. Ответь только JSON."
             ),
             "run_command" => format!(
-                "Приложение запущено: {}. Не вызывай run_command с ним повторно. \
-                 Если в запросе пользователя есть ещё действия — выполни их следующим действием. \
-                 Если это была единственная задача — верни final ровно: «Запущено: {}». Ответь только JSON.",
+                "run_command: приложение «{}» запущено. \
+                 Если задач больше нет — верни final коротко: «Запущено: {}». \
+                 Иначе выполни следующее действие. Ответь только JSON.",
                 summary.title, summary.title
             ),
             "open_path" => format!(
-                "Путь открыт: {}. Не повторяй open_path. \
-                 Если в запросе есть ещё действия — выполни их. \
-                 Если всё сделано — верни final ровно: «Открыл: {}». Ответь только JSON.",
+                "open_path: путь «{}» открыт. \
+                 Если задач больше нет — верни final коротко: «Открыл: {}». \
+                 Иначе выполни следующее действие. Ответь только JSON.",
                 summary.title, summary.title
             ),
             "search_google" | "search_youtube" => format!(
-                "Страница поиска открыта в браузере: {}. Не повторяй поиск. \
-                 Ты не видишь результаты и не должен их выдумывать. \
-                 Если в запросе есть ещё действия — выполни их; иначе верни final ровно: \
-                 «Открыл поиск: {}». Ответь только JSON.",
-                summary.title, summary.title
+                "{}: открыт поиск «{}». Результаты тебе не видны — не выдумывай их. \
+                 Если задач больше нет — верни final коротко: «Открыл поиск: {}». \
+                 Иначе выполни следующее действие. Ответь только JSON.",
+                kind, summary.title, summary.title
             ),
             "list_apps" => format!(
-                "{detail} Если нужен поиск конкретного приложения, используй find_apps. \
+                "{detail}\nЕсли нужен поиск конкретного приложения — используй find_apps. \
                  Ответь только JSON."
             ),
             _ => format!(
-                "Результат действия {kind}: {}. Если задача выполнена — верни final; \
-                 иначе верни следующее действие. Ответь только JSON.",
+                "{kind}: {}. Если задача выполнена — верни final; иначе следующее действие. \
+                 Ответь только JSON.",
                 summary.title
             ),
         }
@@ -544,6 +610,7 @@ impl Brain {
             );
         }
         match summary.type_.as_str() {
+            "ask" => summary.title.clone(),
             "list_apps" => "Установленные приложения можно найти по названию.".to_owned(),
             "find_apps" => "Не удалось выбрать приложение. Уточните название.".to_owned(),
             "terminal" => "Команда выполнена.".to_owned(),
@@ -565,6 +632,13 @@ pub struct ActionSummary {
     pub title: String,
     pub ok: bool,
     pub detail: Option<String>,
+    /// Инструмент нашёл варианты, но не уверен в выборе — нужен вопрос пользователю.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_choice: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ActionSummary {
@@ -574,6 +648,7 @@ impl ActionSummary {
             title: title.into(),
             ok: true,
             detail,
+            needs_choice: false,
         }
     }
 
@@ -583,6 +658,7 @@ impl ActionSummary {
             title: title.into(),
             ok: true,
             detail: Some(detail.into()),
+            needs_choice: false,
         }
     }
 
@@ -596,6 +672,7 @@ impl ActionSummary {
             title: title.into(),
             ok: true,
             detail: Some(detail.into()),
+            needs_choice: false,
         }
     }
 
@@ -605,6 +682,7 @@ impl ActionSummary {
             title: path.into(),
             ok: true,
             detail: None,
+            needs_choice: false,
         }
     }
 
@@ -614,6 +692,7 @@ impl ActionSummary {
             title: url.into(),
             ok: true,
             detail: None,
+            needs_choice: false,
         }
     }
 
@@ -623,6 +702,7 @@ impl ActionSummary {
             title: title.into(),
             ok: true,
             detail: Some(detail.into()),
+            needs_choice: false,
         }
     }
 
@@ -632,6 +712,27 @@ impl ActionSummary {
             title: title.into(),
             ok: true,
             detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
+    pub fn find_apps_choices(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "find_apps".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: true,
+        }
+    }
+
+    pub fn ask(text: impl Into<String>) -> Self {
+        Self {
+            type_: "ask".to_owned(),
+            title: text.into(),
+            ok: true,
+            detail: None,
+            needs_choice: false,
         }
     }
 
@@ -645,6 +746,7 @@ impl ActionSummary {
             title: title.into(),
             ok: false,
             detail: Some(detail.into()),
+            needs_choice: false,
         }
     }
 }
@@ -693,7 +795,21 @@ impl AgentAction {
             "open" | "open_link" | "open_url" => "open_url".to_owned(),
             "open_path" | "open_folder" | "open_directory" | "open_file" | "open_location"
             | "show_in_folder" => "open_path".to_owned(),
-            "answer" | "final" => "final".to_owned(),
+            "answer" | "final" | "финал" | "итог" | "ответ" | "готово" => {
+                "final".to_owned()
+            }
+            "ask" | "clarify" | "question" | "уточнить" | "уточнение" | "вопрос" => {
+                "ask".to_owned()
+            }
+            "терминал" | "консоль" => "terminal".to_owned(),
+            "найти_приложение" | "поиск_приложений" => {
+                "find_apps".to_owned()
+            }
+            "запустить_приложение" => "run_command".to_owned(),
+            "открыть_путь" | "открыть_папку" => "open_path".to_owned(),
+            "открыть_ссылку" | "открыть_сайт" => "open_url".to_owned(),
+            "поиск_google" | "гугл" => "search_google".to_owned(),
+            "поиск_youtube" | "ютуб" => "search_youtube".to_owned(),
             _ => raw,
         }
     }
@@ -749,6 +865,40 @@ pub enum BrainError {
     Llm(#[from] LlmError),
 }
 
+fn current_datetime_hint() -> Option<String> {
+    let output = std::process::Command::new("date")
+        .args(["+%Y-%m-%d %H:%M %Z"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn request_needs_terminal_calculation(request: &str) -> bool {
+    let lower = request.to_lowercase();
+    let asks_calc = [
+        "сравни",
+        "через сколько",
+        "сколько дней",
+        "сколько осталось",
+        "посчитай",
+        "разниц",
+        "когда ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    asks_calc
+        && (lower.contains("дат")
+            || lower.contains("время")
+            || lower.contains("год")
+            || lower.contains("дн")
+            || lower.contains("час")
+            || lower.contains("месяц"))
+}
+
 /// Некоторые слабые модели отдают JSON-final внутри text с неэкранированными
 /// кавычками. Достаём текст, чтобы не показывать пользователю сырой JSON.
 fn strip_malformed_final_wrapper(input: &str) -> Option<String> {
@@ -791,6 +941,31 @@ fn decode_html_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_marks_tools_and_supports_ask() {
+        let action =
+            Brain::extract_agent_action(r#"{"action":"ask","text":"Уточните приложение"}"#)
+                .unwrap();
+        assert_eq!(action.normalized_kind(), "ask");
+        assert_eq!(action.text.as_deref(), Some("Уточните приложение"));
+
+        let prompt = Brain::system_prompt(None);
+        for tool in [
+            "terminal",
+            "find_apps",
+            "run_command",
+            "open_url",
+            "ask",
+            "final",
+        ] {
+            assert!(
+                prompt.contains(tool),
+                "prompt должен описывать инструмент {tool}"
+            );
+        }
+        assert!(prompt.contains("Не выдумывай"));
+    }
 
     #[test]
     fn extracts_fenced_action() {
