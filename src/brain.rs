@@ -56,6 +56,7 @@ impl Brain {
         let mut last_reply: Option<String> = None;
         let mut last_signature: Option<String> = None;
         let mut last_summary: Option<ActionSummary> = None;
+        let mut compound_nudges = 0usize;
 
         for _ in 0..max_iterations {
             let (reply, rate) = self.complete_and_rate(&messages).await?;
@@ -81,6 +82,27 @@ impl Brain {
             ));
 
             if kind == "final" {
+                // Слабая модель часто завершается после первого действия в
+                // составном запросе («открой X и поставь громкость 70»).
+                let completed = actions
+                    .iter()
+                    .filter(|item| {
+                        item.ok && !matches!(item.type_.as_str(), "find_apps" | "list_apps")
+                    })
+                    .count();
+                if compound_nudges < 2
+                    && completed < 2
+                    && Self::looks_like_compound_request(request)
+                {
+                    compound_nudges += 1;
+                    messages.push(ChatMessage::user(
+                        "Ты выполнил не все задачи из исходного запроса. \
+                         Выполни оставшиеся действия по порядку. \
+                         Не возвращай final, пока все задачи не выполнены. Ответь только JSON."
+                            .to_owned(),
+                    ));
+                    continue;
+                }
                 let reply = Self::clean_final_text(action.text.as_deref().unwrap_or_default());
                 return Ok(TurnResult {
                     reply,
@@ -162,6 +184,39 @@ impl Brain {
         Ok((reply, tokens_per_second))
     }
 
+    /// Простая эвристика для составных просьб: два действия и связка «и/затем».
+    fn looks_like_compound_request(request: &str) -> bool {
+        let lower = request.to_lowercase();
+        let has_connector = [" и ", " затем ", " потом ", " после этого ", " также "]
+            .iter()
+            .any(|word| lower.contains(word));
+        if !has_connector {
+            return false;
+        }
+        let verbs = [
+            "открой",
+            "открыть",
+            "запусти",
+            "запустить",
+            "поставь",
+            "поставить",
+            "сделай",
+            "сделать",
+            "установи",
+            "включи",
+            "выключи",
+            "найди",
+            "найти",
+            "проверь",
+            "зайди",
+            "перейди",
+            "напиши",
+            "отправь",
+            "создай",
+        ];
+        verbs.iter().filter(|verb| lower.contains(**verb)).count() >= 2
+    }
+
     /// Системный промпт с JSON-схемой доступных действий агента.
     fn system_prompt(context: Option<&str>) -> String {
         let mut prompt = r#"Ты — ZoKy, локальный AI-агент на Linux. Ты сам выполняешь задачи через инструменты.
@@ -179,6 +234,7 @@ impl Brain {
 {"action":"final","text":"Краткий ответ."} — ответ пользователю
 
 Как выбирать действие:
+- Если в запросе несколько задач («открой X и поставь громкость 70») — выполни ВСЕ по очереди. Не возвращай final после первого действия.
 - Открыть приложение: find_apps с простыми ключевыми словами (можно перевести на английский), затем run_command с точной командой из результата. Не выдумывай команды.
 - Открыть папку/файл по пути: сразу open_path с этим путём. Не ищи путь через find_apps.
 - Громкость, звук, процессы, сеть, диагностика: terminal (pactl/wpctl/amixer и т.п.).
@@ -373,19 +429,22 @@ impl Brain {
                  Если нужно продолжить — верни следующее действие. Ответь только JSON."
             ),
             "run_command" => format!(
-                "Приложение уже запущено: {}. Не вызывай run_command повторно. \
-                 Верни final ровно: «Запущено: {}». Ответь только JSON.",
+                "Приложение запущено: {}. Не вызывай run_command с ним повторно. \
+                 Если в запросе пользователя есть ещё действия — выполни их следующим действием. \
+                 Если это была единственная задача — верни final ровно: «Запущено: {}». Ответь только JSON.",
                 summary.title, summary.title
             ),
             "open_path" => format!(
-                "Путь уже открыт: {}. Не повторяй open_path. \
-                 Верни final ровно: «Открыл: {}». Ответь только JSON.",
+                "Путь открыт: {}. Не повторяй open_path. \
+                 Если в запросе есть ещё действия — выполни их. \
+                 Если всё сделано — верни final ровно: «Открыл: {}». Ответь только JSON.",
                 summary.title, summary.title
             ),
             "search_google" | "search_youtube" => format!(
-                "Страница поиска уже открыта в браузере: {}. Не повторяй search_google/search_youtube. \
-                 Ты не видишь результаты поиска и не должен их выдумывать. \
-                 Верни final ровно: «Открыл поиск: {}». Ответь только JSON.",
+                "Страница поиска открыта в браузере: {}. Не повторяй поиск. \
+                 Ты не видишь результаты и не должен их выдумывать. \
+                 Если в запросе есть ещё действия — выполни их; иначе верни final ровно: \
+                 «Открыл поиск: {}». Ответь только JSON.",
                 summary.title, summary.title
             ),
             "list_apps" => format!(

@@ -113,6 +113,34 @@ impl AppState {
             return Err("Пустое сообщение".to_owned());
         }
 
+        if let Some(parts) = split_compound_request(text) {
+            let mut combined = TurnResult {
+                reply: String::new(),
+                tokens_per_second: None,
+                actions: Vec::new(),
+            };
+            for part in parts {
+                let mut result = self.send_message_single(&part).await?;
+                if !result.reply.trim().is_empty() {
+                    if !combined.reply.is_empty() {
+                        combined.reply.push(' ');
+                    }
+                    combined.reply.push_str(result.reply.trim());
+                }
+                if result.tokens_per_second.is_some() {
+                    combined.tokens_per_second = result.tokens_per_second;
+                }
+                combined.actions.append(&mut result.actions);
+            }
+            return Ok(combined);
+        }
+
+        self.send_message_single(text).await
+    }
+
+    async fn send_message_single(&self, text: &str) -> Result<TurnResult, String> {
+        let text = text.trim();
+
         let base_url = self.ready_base_url()?;
         let client =
             LlmClient::new(&base_url, LOCAL_MODEL_ID).map_err(|error| error.to_string())?;
@@ -274,6 +302,22 @@ fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
         ));
     }
 
+    if looks_like_volume_request(&lower) {
+        return Some(
+            "Пользователь просит изменить громкость/звук. Используй действие terminal \
+             с командой вроде pactl set-sink-volume @DEFAULT_SINK@ 70%. \
+             Не используй find_apps и run_command."
+                .to_owned(),
+        );
+    }
+
+    if looks_like_compound_request(text) {
+        return Some(format!(
+            "В запросе пользователя несколько задач. Выполни их ВСЕ по порядку \
+             и не возвращай final после первой. Исходный запрос: «{text}»."
+        ));
+    }
+
     let query = extract_launch_query(text)?;
     Some(format!(
         "Пользователь просит открыть/запустить приложение («{query}»). \
@@ -298,7 +342,14 @@ fn execute_run_command(
     // Модель должна передать команду/имя из результата find_apps или list_apps.
     // Разрешаем точное совпадение, а также общий поиск по метаданным, если модель
     // назвала приложение чуть иначе.
-    let app = find_exact_app(requested, apps).or_else(|| find_best_app(requested, apps));
+    let exact = find_exact_app(requested, apps);
+    if exact.is_none() && looks_like_shell_command(requested) {
+        return Err(
+            "Это shell-команда, а не приложение. Используй действие terminal с этой командой."
+                .to_owned(),
+        );
+    }
+    let app = exact.or_else(|| find_best_app(requested, apps));
 
     let Some(app) = app else {
         if let Some(hint) = search_hint_for_command(requested) {
@@ -333,9 +384,9 @@ fn execute_find_apps(action: &AgentAction, apps: &[InstalledApp]) -> Result<Acti
     let matches = find_matching_apps(query, apps);
     if matches.is_empty() {
         return Err(format!(
-            "По запросу «{query}» приложения не найдены. Не используй list_apps. \
-             Попробуй find_apps с более простым названием (можно перевести на английский) \
-             или terminal, если нужна команда."
+            "По запросу «{query}» приложения не найдены. Не используй list_apps \
+             и не запускай приложение через terminal. Попробуй другое название \
+             (можно перевести на английский) или честно скажи в final, что приложение не найдено."
         ));
     }
 
@@ -456,6 +507,97 @@ fn expand_home_path(raw: &str) -> String {
             .into_owned();
     }
     raw.to_owned()
+}
+
+/// Разбивает однозначный составной запрос на отдельные действия, чтобы слабая
+/// модель не теряла вторую задачу («открой X и поставь громкость 70»).
+fn split_compound_request(text: &str) -> Option<Vec<String>> {
+    let separators = [" после этого ", " затем ", " потом ", " также ", " и "];
+    let mut parts = vec![text.trim().to_owned()];
+    for separator in separators {
+        let mut next = Vec::new();
+        for part in parts {
+            next.extend(part.split(separator).map(|piece| piece.trim().to_owned()));
+        }
+        parts = next;
+    }
+    if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    if !parts.iter().all(|part| clause_starts_with_action(part)) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn clause_starts_with_action(clause: &str) -> bool {
+    let lower = clause.trim().to_lowercase();
+    let lower = lower
+        .trim_start_matches("пожалуйста")
+        .trim_start_matches([' ', ',']);
+    const VERBS: &[&str] = &[
+        "открой",
+        "открыть",
+        "запусти",
+        "запустить",
+        "поставь",
+        "поставить",
+        "сделай",
+        "сделать",
+        "установи",
+        "включи",
+        "выключи",
+        "найди",
+        "найти",
+        "проверь",
+        "зайди",
+        "перейди",
+        "напиши",
+        "отправь",
+        "создай",
+    ];
+    VERBS.iter().any(|verb| lower.starts_with(verb))
+}
+
+fn looks_like_compound_request(request: &str) -> bool {
+    let lower = request.to_lowercase();
+    let has_connector = [" и ", " затем ", " потом ", " после этого ", " также "]
+        .iter()
+        .any(|word| lower.contains(word));
+    if !has_connector {
+        return false;
+    }
+    let verbs = [
+        "открой",
+        "открыть",
+        "запусти",
+        "запустить",
+        "поставь",
+        "поставить",
+        "сделай",
+        "сделать",
+        "установи",
+        "включи",
+        "выключи",
+        "найди",
+        "найти",
+        "проверь",
+        "зайди",
+        "перейди",
+        "напиши",
+        "отправь",
+        "создай",
+    ];
+    verbs.iter().filter(|verb| lower.contains(**verb)).count() >= 2
+}
+
+fn looks_like_volume_request(lower: &str) -> bool {
+    (lower.contains("громкост") || lower.contains("volume") || lower.contains("звук"))
+        && (lower.contains('%') || lower.chars().any(|ch| ch.is_ascii_digit()))
+}
+
+fn looks_like_shell_command(value: &str) -> bool {
+    value.contains(char::is_whitespace) || value.contains(['|', ';', '&', '$', '>', '<', '%', '@'])
 }
 
 fn looks_like_filesystem_path(value: &str) -> bool {
@@ -879,6 +1021,22 @@ mod tests {
     }
 
     #[test]
+    fn splits_compound_requests_into_actions() {
+        assert_eq!(
+            split_compound_request("Открой яндекс музыку и поставь громкость 70"),
+            Some(vec![
+                "Открой яндекс музыку".to_owned(),
+                "поставь громкость 70".to_owned(),
+            ])
+        );
+        assert_eq!(split_compound_request("Открой файлы и папки"), None);
+        assert_eq!(
+            split_compound_request("Найди в гугл новости и погоду"),
+            None
+        );
+    }
+
+    #[test]
     fn detects_open_path_requests() {
         assert_eq!(
             detect_open_path_request("открой файлы в папке /"),
@@ -889,6 +1047,22 @@ mod tests {
             Some(expand_home_path("~/Downloads"))
         );
         assert_eq!(detect_open_path_request("открой настройки"), None);
+    }
+
+    #[test]
+    fn rejects_shell_command_in_run_command() {
+        let action = AgentAction {
+            action: "run_command".to_owned(),
+            command: Some("pactl set-sink-volume @DEFAULT_SINK@ 70%".to_owned()),
+            target: None,
+            url: None,
+            path: None,
+            query: None,
+            text: None,
+        };
+        let error = execute_run_command(&action, &[]).unwrap_err();
+        assert!(error.contains("terminal"));
+        assert!(looks_like_volume_request("поставь громкость 70"));
     }
 
     #[test]

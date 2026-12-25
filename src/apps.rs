@@ -37,15 +37,19 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
         collect_desktop_files(&dir, 0, &mut files);
     }
 
-    let mut apps = Vec::new();
-    let mut seen = HashSet::new();
+    let mut apps: Vec<InstalledApp> = Vec::new();
     for path in files {
         let Some(app) = parse_desktop_file(&path) else {
             continue;
         };
-        // Предпочитаем нативный .desktop дублю из flatpak/snap с тем же именем.
         let key = app.name.to_lowercase();
-        if seen.insert(key) {
+        if let Some(existing) = apps.iter_mut().find(|item| item.name.to_lowercase() == key) {
+            // Для одинаковых имён flatpak/snap обычно надёжнее системной сборки,
+            // которая может зависеть от отсутствующих библиотек.
+            if is_packaged_app(&app) && !is_packaged_app(existing) {
+                *existing = app;
+            }
+        } else {
             apps.push(app);
         }
     }
@@ -183,6 +187,13 @@ pub fn launch_installed_app(app: &InstalledApp) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("не удалось запустить «{}»: {error}", app.name))?;
     Ok(())
+}
+
+fn is_packaged_app(app: &InstalledApp) -> bool {
+    let desktop = app.desktop_file.to_string_lossy();
+    desktop.starts_with("/var/lib/flatpak/")
+        || desktop.starts_with("/var/lib/snapd/")
+        || desktop.contains("/flatpak/exports/")
 }
 
 fn application_dirs() -> Vec<PathBuf> {
@@ -620,6 +631,8 @@ fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
                 best = best.max(60 + variant.chars().count() as u32);
             } else if !alias.is_empty() && variant.contains(alias) && alias.chars().count() >= 3 {
                 best = best.max(50 + alias.chars().count() as u32);
+            } else if fuzzy_term_match(variant, alias) {
+                best = best.max(45 + variant.chars().count() as u32);
             }
         }
     }
@@ -634,7 +647,10 @@ fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
     let mut name_matches = 0u32;
     let mut extra_matches = 0u32;
     for term in query_terms {
-        if names.iter().any(|name| name == term) {
+        if names
+            .iter()
+            .any(|name| name == term || fuzzy_term_match(term, name))
+        {
             name_matches += 1;
         } else if extras.iter().any(|extra| extra == term) {
             extra_matches += 1;
@@ -643,6 +659,45 @@ fn score_app(app: &InstalledApp, query_terms: &[String]) -> u32 {
     best = best.max(name_matches * 20 + extra_matches * 6);
 
     best
+}
+
+/// Допускает одну опечатку/разницу транслитерации в длинных словах:
+/// «дискорд» → diskord ≈ discord.
+fn fuzzy_term_match(left: &str, right: &str) -> bool {
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    if left_chars.len() < 5 || right_chars.len() < 5 {
+        return false;
+    }
+    if left_chars.len().abs_diff(right_chars.len()) > 1 {
+        return false;
+    }
+    let (shorter, longer) = if left_chars.len() <= right_chars.len() {
+        (&left_chars, &right_chars)
+    } else {
+        (&right_chars, &left_chars)
+    };
+    let mut i = 0;
+    let mut j = 0;
+    let mut edits = 0;
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if shorter.len() == longer.len() {
+            i += 1;
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    edits + (longer.len() - j) + (shorter.len() - i) <= 1
 }
 
 fn normalize(value: &str) -> String {
@@ -790,6 +845,20 @@ mod tests {
             extract_launch_query("Запусти приложение Яндекс Музыка").unwrap(),
             "Яндекс Музыка"
         );
+    }
+
+    #[test]
+    fn finds_discord_by_russian_transliteration() {
+        let apps = vec![InstalledApp {
+            name: "Discord".into(),
+            aliases: vec!["Discord".into(), "discord".into()],
+            command: "discord".into(),
+            description: None,
+            keywords: Vec::new(),
+            exec: vec!["discord".into()],
+            desktop_file: PathBuf::from("discord.desktop"),
+        }];
+        assert_eq!(find_matching_apps("дискорд", &apps)[0].command, "discord");
     }
 
     #[test]
