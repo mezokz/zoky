@@ -1,0 +1,344 @@
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep};
+
+pub const LOCAL_MODEL_ID: &str = "zoky";
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STDERR_TAIL_LINES: usize = 20;
+const STDERR_LINE_LIMIT: usize = 400;
+
+pub struct LlamaServer {
+    child: Option<Child>,
+    base_url: String,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl LlamaServer {
+    pub async fn start(
+        model_path: &Path,
+        gpu_layers: u32,
+        context_size: u32,
+    ) -> Result<Self, ServerError> {
+        if !model_path.is_file() {
+            return Err(ServerError::ModelMissing(model_path.display().to_string()));
+        }
+
+        if gpu_layers > 0 {
+            match gpu_offloading_available() {
+                Ok(false) => {
+                    return Err(ServerError::GpuUnavailable(gpu_layers));
+                }
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "не удалось проверить GPU-устройства llama-server");
+                }
+            }
+        }
+
+        let port = free_port().map_err(ServerError::Port)?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+
+        let mut command = Command::new("llama-server");
+        detach_child_on_parent_exit(&mut command);
+        command
+            .arg("--model")
+            .arg(model_path)
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--n-gpu-layers")
+            .arg(gpu_layers.to_string())
+            .arg("--ctx-size")
+            .arg(context_size.to_string())
+            .arg("--alias")
+            .arg(LOCAL_MODEL_ID)
+            .arg("--jinja")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ServerError::NotFound
+            } else {
+                ServerError::Spawn(error.to_string())
+            }
+        })?;
+        let mut child = ChildGuard { child: Some(child) };
+        if let Some(stderr) = child.child.as_mut().and_then(|child| child.stderr.take()) {
+            let tail = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || read_stderr(stderr, tail));
+        }
+
+        let health_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|error| ServerError::Health(error.to_string()))?;
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+
+        loop {
+            if let Some(process) = child.child.as_mut() {
+                match process.try_wait() {
+                    Ok(Some(status)) => {
+                        return Err(ServerError::Exited(exit_details(status, &stderr_tail)));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(ServerError::Health(error.to_string())),
+                }
+            }
+
+            let ready = health_client
+                .get(&health_url)
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success());
+            if ready {
+                let process = child.child.take().ok_or_else(|| {
+                    ServerError::Health("процесс неожиданно завершился".to_owned())
+                })?;
+                return Ok(Self {
+                    child: Some(process),
+                    base_url: format!("http://127.0.0.1:{port}/v1"),
+                    stderr_tail: Arc::clone(&stderr_tail),
+                });
+            }
+
+            if Instant::now() >= deadline {
+                return Err(ServerError::Timeout(STARTUP_TIMEOUT.as_secs()));
+            }
+            sleep(HEALTH_POLL_INTERVAL).await;
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Checks that the server process is still running, reaping it if it has exited.
+    pub fn check_alive(&mut self) -> Result<(), ServerError> {
+        let Some(process) = self.child.as_mut() else {
+            return Ok(());
+        };
+        match process.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => {
+                let details = exit_details(status, &self.stderr_tail);
+                self.child.take();
+                Err(ServerError::Exited(details))
+            }
+            Err(error) => Err(ServerError::Health(error.to_string())),
+        }
+    }
+
+    pub fn stop(mut self) {
+        self.terminate();
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for LlamaServer {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Не даёт `llama-server` пережить родительский процесс: если приложение
+/// завершится аварийно (SIGKILL, Ctrl+C в `cargo tauri dev`), ядро пришлёт
+/// дочернему процессу SIGTERM. Иначе такие процессы остаются висеть, занимают
+/// VRAM/RAM и следующие запуски падают с `failed to create context`.
+#[cfg(target_os = "linux")]
+fn detach_child_on_parent_exit(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: в pre_exec вызываются только async-signal-safe системные вызовы.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Родитель мог умереть между fork и prctl.
+            if libc::getppid() != parent_pid {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detach_child_on_parent_exit(_command: &mut Command) {}
+
+fn free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+    listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|error| error.to_string())
+}
+
+/// llama-server отдаёт слои на GPU только если `--list-devices` показывает
+/// хотя бы одно устройство. Иначе `gpu_layers > 0` гарантированно упадёт с
+/// `common_init_: failed to create context with model` ещё до запуска сервера.
+fn gpu_offloading_available() -> Result<bool, String> {
+    let output = Command::new("llama-server")
+        .arg("--list-devices")
+        .output()
+        .map_err(|error| error.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(device_section_has_entries(&stdout) || device_section_has_entries(&stderr))
+}
+
+/// В выводе `--list-devices` строки устройств идут с отступом сразу после
+/// заголовка "Available devices:".
+fn device_section_has_entries(text: &str) -> bool {
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Available devices:" {
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if trimmed.is_empty() || trimmed == "(none)" {
+            continue;
+        }
+        if line.starts_with(|c: char| c.is_whitespace()) {
+            return true;
+        }
+        break;
+    }
+    false
+}
+
+pub fn llama_server_available() -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| is_executable(&dir.join("llama-server")))
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn read_stderr(stderr: ChildStderr, tail: Arc<Mutex<VecDeque<String>>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer).trim_end().to_owned();
+                tracing::info!(target: "llama_server", "{line}");
+                if let Ok(mut tail) = tail.lock() {
+                    if tail.len() == STDERR_TAIL_LINES {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line.chars().take(STDERR_LINE_LIMIT).collect());
+                }
+            }
+        }
+    }
+}
+
+fn exit_details(status: ExitStatus, tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let details = tail
+        .lock()
+        .ok()
+        .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join(" | "))
+        .unwrap_or_default();
+    if details.is_empty() {
+        format!("код выхода {status}")
+    } else {
+        format!("код выхода {status}; {details}")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("файл модели не найден: {0}")]
+    ModelMissing(String),
+    #[error(
+        "gpu_layers = {0} запрошен, но llama-server не видит GPU-устройств; установите gpu_layers = 0 в настройках модели"
+    )]
+    GpuUnavailable(u32),
+    #[error("llama-server не найден. Установите llama.cpp и добавьте llama-server в PATH")]
+    NotFound,
+    #[error("не удалось подобрать свободный порт: {0}")]
+    Port(String),
+    #[error("не удалось запустить llama-server: {0}")]
+    Spawn(String),
+    #[error("llama-server завершился до готовности: {0}")]
+    Exited(String),
+    #[error("локальная модель не загрузилась за {0} с")]
+    Timeout(u64),
+    #[error("не удалось проверить готовность llama-server: {0}")]
+    Health(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_section_has_entries;
+
+    #[test]
+    fn none_placeholder_is_not_a_device() {
+        assert!(!device_section_has_entries(
+            "Available devices:\n  (none)\n"
+        ));
+    }
+
+    #[test]
+    fn listed_device_is_detected() {
+        assert!(device_section_has_entries(
+            "Available devices:\n  Vulkan0: NVIDIA GeForce GTX 1060\n"
+        ));
+    }
+}

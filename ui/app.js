@@ -1,0 +1,566 @@
+const tauri = window.__TAURI__;
+const core = tauri?.core;
+const invoke = core ? core.invoke.bind(core) : null;
+const dialogApi = tauri?.dialog;
+
+const chat = document.getElementById("chat");
+const setup = document.getElementById("setup");
+const loading = document.getElementById("loading");
+const errorState = document.getElementById("error-state");
+const errorDetail = document.getElementById("error-detail");
+const setupError = document.getElementById("setup-error");
+const empty = document.getElementById("empty");
+
+const llamaServerState = document.getElementById("llama-server-state");
+const checkLlamaButton = document.getElementById("check-llama");
+const setupPickButton = document.getElementById("setup-pick");
+const setupSettingsButton = document.getElementById("setup-settings");
+const retryButton = document.getElementById("retry-llm");
+const errorSettingsButton = document.getElementById("error-settings");
+
+const composer = document.getElementById("composer");
+const messageInput = document.getElementById("message");
+const sendButton = document.getElementById("send");
+
+const settingsDialog = document.getElementById("settings");
+const settingsOpen = document.getElementById("settings-open");
+const settingsForm = document.getElementById("settings-form");
+const settingsCancel = document.getElementById("settings-cancel");
+const settingsClose = document.getElementById("settings-close");
+const settingsSave = document.getElementById("settings-save");
+const formStatus = document.getElementById("form-status");
+const settingsError = document.getElementById("settings-error");
+const modelError = document.getElementById("model-error");
+const modelErrorText = document.getElementById("model-error-text");
+const bannerRetry = document.getElementById("banner-retry");
+const modelPathInput = document.getElementById("model-path");
+const modelBrowseButton = document.getElementById("model-browse");
+const gpuLayersInput = document.getElementById("gpu-layers");
+const contextSizeInput = document.getElementById("context-size");
+
+const statusElement = document.getElementById("status");
+const statusText = document.getElementById("status-text");
+const statusRate = document.getElementById("status-rate");
+const typingTemplate = document.getElementById("typing-template");
+
+let statusKind = "not_configured";
+let statusMessage = "Модель не настроена";
+let statusDetail = "";
+let busy = false;
+let statusPollTimer = null;
+let typingIndicator = null;
+let closeTimer = null;
+
+function hasMessages() {
+  return chat.querySelector(".message") !== null;
+}
+
+function updateChatState() {
+  const messages = hasMessages();
+  const centered = !messages && statusKind !== "ready";
+
+  chat.classList.toggle("chat--centered", centered);
+  setup.hidden = !(statusKind === "not_configured" && !messages);
+  loading.hidden = !(statusKind === "starting" && !messages);
+  errorState.hidden = !(statusKind === "error" && !messages);
+  empty.hidden = !(statusKind === "ready" && !messages);
+  modelError.hidden = !(statusKind === "error" && messages);
+  modelErrorText.textContent = statusDetail
+    ? `${statusMessage}: ${statusDetail}`
+    : statusMessage;
+}
+
+function updateSendButton() {
+  sendButton.disabled = busy || messageInput.value.trim().length === 0;
+}
+
+function setBusy(value) {
+  busy = value;
+  messageInput.disabled = value;
+  updateSendButton();
+}
+
+function applyStatus(status) {
+  statusKind = status.kind;
+  statusMessage = status.message;
+  statusDetail = status.detail ?? "";
+  statusElement.dataset.kind = status.kind;
+  statusText.textContent = statusMessage;
+
+  const rate = Number(status.tokens_per_second);
+  if (Number.isFinite(rate)) {
+    statusRate.hidden = false;
+    statusRate.textContent = `${Math.round(rate)} ток/s`;
+  } else {
+    statusRate.hidden = true;
+    statusRate.textContent = "";
+  }
+  errorDetail.textContent = statusDetail;
+  updateSendButton();
+  updateChatState();
+  if (
+    statusKind === "ready" &&
+    !busy &&
+    !settingsDialog.open &&
+    document.activeElement === document.body
+  ) {
+    messageInput.focus();
+  }
+}
+
+function scheduleStatusPoll() {
+  if (statusPollTimer !== null) {
+    return;
+  }
+  statusPollTimer = window.setTimeout(async () => {
+    statusPollTimer = null;
+    await refreshStatus();
+  }, 1000);
+}
+
+async function refreshStatus() {
+  try {
+    const status = await invoke("llm_status");
+    applyStatus(status);
+    if (status.kind === "starting") {
+      scheduleStatusPoll();
+    }
+  } catch (error) {
+    applyStatus({
+      kind: "error",
+      message: "Модель не запустилась",
+      detail: `Не удалось получить состояние модели: ${String(error)}`,
+    });
+  }
+}
+
+function renderSettingsError(message) {
+  settingsError.hidden = !message;
+  settingsError.textContent = message ?? "";
+}
+
+const HTML_ESCAPES = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
+}
+
+function formatInline(html) {
+  return html
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*]+?)\*/g, "<em>$1</em>");
+}
+
+function renderMarkdown(text) {
+  const escaped = escapeHtml(text);
+  const lines = escaped.split("\n");
+  const parts = [];
+  let paragraph = [];
+  let list = null;
+
+  function flushParagraph() {
+    if (paragraph.length) {
+      parts.push(`<p>${formatInline(paragraph.join("<br>"))}</p>`);
+      paragraph = [];
+    }
+  }
+
+  function flushList() {
+    if (!list) {
+      return;
+    }
+    parts.push(
+      `<${list.type}>${list.items
+        .map((item) => `<li>${formatInline(item)}</li>`)
+        .join("")}</${list.type}>`
+    );
+    list = null;
+  }
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const trimmed = line.trim();
+    if (trimmed === "") {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+
+    const heading = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      flushParagraph();
+      flushList();
+      const level = heading[1].length;
+      parts.push(`<h${level}>${formatInline(heading[2])}</h${level}>`);
+      continue;
+    }
+
+    if (trimmed.match(/^```(\w*)\s*$/)) {
+      if (list || paragraph.length) {
+        flushParagraph();
+        flushList();
+      }
+      const codeLines = [];
+      let close = index + 1;
+      while (close < lines.length && !lines[close].trim().startsWith("```")) {
+        codeLines.push(escapeHtml(lines[close]));
+        close += 1;
+      }
+      parts.push(`<pre><code>${codeLines.join("\n")}</code></pre>`);
+      index = close;
+      continue;
+    }
+
+    let listType = null;
+    let itemText = line;
+    if (/^[*+-]\s/.test(trimmed)) {
+      listType = "ul";
+      itemText = trimmed.replace(/^[*+-]\s/, "");
+    } else if (/^\d+\.\s/.test(trimmed)) {
+      listType = "ol";
+      itemText = trimmed.replace(/^\d+\.\s/, "");
+    }
+
+    if (listType) {
+      if (!list || list.type !== listType) {
+        flushList();
+        list = { type: listType, items: [] };
+      }
+      list.items.push(itemText);
+      continue;
+    }
+
+    flushList();
+    paragraph.push(trimmed);
+  }
+
+  flushParagraph();
+  flushList();
+
+  return parts.join("");
+}
+
+function fillSettings(view) {
+  const { settings } = view;
+  modelPathInput.value = settings.local.model_path;
+  gpuLayersInput.value = settings.local.gpu_layers;
+  contextSizeInput.value = settings.local.context_size;
+  renderSettingsError(view.settings_error);
+}
+
+async function loadSettings() {
+  try {
+    const view = await invoke("get_settings");
+    fillSettings(view);
+  } catch (error) {
+    renderSettingsError(`Не удалось прочитать настройки: ${String(error)}`);
+  }
+}
+
+async function openSettings() {
+  if (settingsDialog.open || settingsDialog.classList.contains("is-closing")) {
+    return;
+  }
+  formStatus.textContent = "";
+  await loadSettings();
+  if (!settingsDialog.open) {
+    settingsDialog.showModal();
+    settingsDialog.focus({ preventScroll: true });
+  }
+}
+
+function closeSettings() {
+  if (!settingsDialog.open || settingsDialog.classList.contains("is-closing")) {
+    return;
+  }
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    settingsDialog.close();
+    return;
+  }
+  settingsDialog.classList.add("is-closing");
+  closeTimer = window.setTimeout(() => {
+    closeTimer = null;
+    settingsDialog.classList.remove("is-closing");
+    if (settingsDialog.open) {
+      settingsDialog.close();
+    }
+  }, 200);
+}
+
+function appendMessage(kind, text) {
+  const article = document.createElement("article");
+  article.className = `message message--${kind}`;
+
+  const body = document.createElement("p");
+  body.className = "message__text";
+  if (kind === "assistant") {
+    body.innerHTML = renderMarkdown(text);
+  } else {
+    body.textContent = text;
+  }
+  article.append(body);
+
+  chat.append(article);
+  updateChatState();
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function appendTyping() {
+  if (typingIndicator) {
+    return;
+  }
+  const fragment = typingTemplate.content.cloneNode(true);
+  typingIndicator = fragment.querySelector(".message");
+  chat.append(fragment);
+  updateChatState();
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function removeTyping() {
+  if (typingIndicator) {
+    typingIndicator.remove();
+    typingIndicator = null;
+  }
+}
+
+async function sendMessage() {
+  const text = messageInput.value.trim();
+  if (!text || busy) {
+    return;
+  }
+
+  messageInput.value = "";
+  appendMessage("user", text);
+  setBusy(true);
+  appendTyping();
+
+  try {
+    const result = await invoke("send_message", { text });
+    removeTyping();
+    appendMessage("assistant", result.reply);
+    await refreshStatus();
+  } catch (error) {
+    removeTyping();
+    appendMessage("error", `Ошибка: ${String(error)}`);
+  } finally {
+    setBusy(false);
+    messageInput.focus();
+  }
+}
+
+function toInteger(value) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+
+  settingsSave.disabled = true;
+  formStatus.textContent = "Сохранение…";
+
+  const settings = {
+    local: {
+      model_path: modelPathInput.value.trim(),
+      gpu_layers: toInteger(gpuLayersInput.value),
+      context_size: toInteger(contextSizeInput.value),
+    },
+  };
+
+  try {
+    const view = await invoke("save_settings", { settings });
+    fillSettings(view);
+    await refreshStatus();
+    closeSettings();
+  } catch (error) {
+    formStatus.textContent = String(error);
+  } finally {
+    settingsSave.disabled = false;
+  }
+}
+
+async function pickModelFile() {
+  if (!dialogApi || typeof dialogApi.open !== "function") {
+    throw new Error("Выбор файла недоступен. Укажите путь вручную в настройках.");
+  }
+
+  let defaultPath;
+  if (invoke) {
+    try {
+      defaultPath = await invoke("default_models_dir");
+    } catch {
+      defaultPath = undefined;
+    }
+  }
+
+  const selected = await dialogApi.open({
+    title: "Модель .gguf",
+    multiple: false,
+    directory: false,
+    defaultPath,
+    filters: [{ name: "Модель GGUF", extensions: ["gguf"] }],
+  });
+  const path = Array.isArray(selected) ? selected[0] : selected;
+  if (!path) {
+    return null;
+  }
+  if (!path.toLowerCase().endsWith(".gguf")) {
+    throw new Error("Выберите файл с расширением .gguf");
+  }
+  return path;
+}
+
+function showSetupError(message) {
+  setupError.hidden = !message;
+  setupError.textContent = message ?? "";
+}
+
+async function chooseModelFromSetup() {
+  showSetupError("");
+  setupPickButton.disabled = true;
+
+  try {
+    const path = await pickModelFile();
+    if (!path) {
+      return;
+    }
+    const view = await invoke("get_settings");
+    view.settings.local.model_path = path;
+    const saved = await invoke("save_settings", { settings: view.settings });
+    fillSettings(saved);
+    await refreshStatus();
+  } catch (error) {
+    showSetupError(String(error));
+  } finally {
+    setupPickButton.disabled = false;
+  }
+}
+
+async function browseModel() {
+  try {
+    const path = await pickModelFile();
+    if (path) {
+      modelPathInput.value = path;
+    }
+  } catch (error) {
+    formStatus.textContent = String(error);
+  }
+}
+
+async function checkLlamaServer() {
+  checkLlamaButton.disabled = true;
+  llamaServerState.textContent = "Проверяю…";
+
+  try {
+    const available = await invoke("check_llama_server");
+    llamaServerState.textContent = available
+      ? "llama-server найден"
+      : "llama-server не найден";
+    llamaServerState.dataset.ok = String(available);
+  } catch (error) {
+    llamaServerState.textContent = `Не удалось проверить llama-server: ${String(error)}`;
+    llamaServerState.dataset.ok = "false";
+  } finally {
+    checkLlamaButton.disabled = false;
+  }
+}
+
+async function retryLlm() {
+  retryButton.disabled = true;
+  bannerRetry.disabled = true;
+  try {
+    await invoke("restart_llm");
+    await refreshStatus();
+  } catch (error) {
+    statusDetail = String(error);
+    errorDetail.textContent = statusDetail;
+    updateChatState();
+  } finally {
+    retryButton.disabled = false;
+    bannerRetry.disabled = false;
+  }
+}
+
+async function init() {
+  if (!invoke) {
+    statusText.textContent = "Интерфейс запущен вне приложения";
+    setup.hidden = true;
+    loading.hidden = true;
+    errorState.hidden = true;
+    empty.hidden = false;
+    empty.querySelector(".empty__title").textContent =
+      "Интерфейс запущен вне приложения";
+    empty.querySelector(".empty__hint").textContent =
+      "Запустите ZoKy командой cargo tauri dev";
+    sendButton.disabled = true;
+    settingsOpen.disabled = true;
+    return;
+  }
+
+  settingsOpen.addEventListener("click", () => {
+    void openSettings();
+  });
+  settingsCancel.addEventListener("click", closeSettings);
+  settingsClose.addEventListener("click", closeSettings);
+  settingsForm.addEventListener("submit", (event) => {
+    void saveSettings(event);
+  });
+  settingsDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeSettings();
+  });
+  settingsDialog.addEventListener("click", (event) => {
+    if (event.target === settingsDialog) {
+      closeSettings();
+    }
+  });
+  settingsDialog.addEventListener("close", () => {
+    formStatus.textContent = "";
+    settingsDialog.classList.remove("is-closing");
+    if (closeTimer !== null) {
+      window.clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  });
+
+  composer.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void sendMessage();
+  });
+  messageInput.addEventListener("input", updateSendButton);
+
+  setupPickButton.addEventListener("click", () => {
+    void chooseModelFromSetup();
+  });
+  setupSettingsButton.addEventListener("click", () => {
+    void openSettings();
+  });
+  checkLlamaButton.addEventListener("click", () => {
+    void checkLlamaServer();
+  });
+  retryButton.addEventListener("click", () => {
+    void retryLlm();
+  });
+  bannerRetry.addEventListener("click", () => {
+    void retryLlm();
+  });
+  errorSettingsButton.addEventListener("click", () => {
+    void openSettings();
+  });
+  modelBrowseButton.addEventListener("click", () => {
+    void browseModel();
+  });
+
+  updateChatState();
+  void checkLlamaServer();
+  await Promise.all([loadSettings(), refreshStatus()]);
+}
+
+void init();

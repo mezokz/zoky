@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ZoKy</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <h1>ZoKy</h1>
+        </div>
+
+        <nav class="sidebar__nav" aria-label="Разделы">
+          <div
+            class="nav-item nav-item--active"
+            aria-label="Чат"
+            aria-current="page"
+            title="Чат"
+          >
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+          </div>
+        </nav>
+
+        <div class="sidebar__footer">
+          <button
+            class="nav-item"
+            id="settings-open"
+            type="button"
+            aria-label="Настройки"
+            title="Настройки"
+          >
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h8M16 18h4" />
+              <circle cx="16" cy="6" r="2" />
+              <circle cx="8" cy="12" r="2" />
+              <circle cx="14" cy="18" r="2" />
+            </svg>
+          </button>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="top">
+          <div class="status" id="status" data-kind="not_configured">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-text">Модель не настроена</span>
+            <span id="status-rate" hidden></span>
+          </div>
+        </header>
+
+        <p class="banner" id="settings-error" hidden></p>
+
+        <div class="banner banner--error" id="model-error" hidden role="alert">
+          <span id="model-error-text"></span>
+          <button class="button button--quiet" id="banner-retry" type="button">
+            Повторить
+          </button>
+        </div>
+
+        <main class="chat" id="chat" aria-live="polite">
+          <section class="setup" id="setup" hidden aria-labelledby="setup-title">
+            <p class="setup__kicker">Локальная модель</p>
+            <h2 id="setup-title">Начнём с модели</h2>
+            <p class="setup__lead">Для разговора нужны llama-server и .gguf.</p>
+
+            <ol class="steps">
+              <li class="steps__item">
+                <span class="steps__number" aria-hidden="true">1</span>
+                <div class="steps__body">
+                  <h3>llama.cpp</h3>
+                  <p>
+                    Установите llama.cpp, чтобы <code>llama-server</code> был в
+                    <code>PATH</code>.
+                  </p>
+                  <p class="steps__hint">Для GPU подойдёт сборка с Vulkan или CUDA.</p>
+                  <p class="steps__state" id="llama-server-state">Проверяю…</p>
+                  <button class="button button--quiet" id="check-llama" type="button">
+                    Проверить снова
+                  </button>
+                </div>
+              </li>
+              <li class="steps__item">
+                <span class="steps__number" aria-hidden="true">2</span>
+                <div class="steps__body">
+                  <h3>Модель .gguf</h3>
+                  <p>Скачайте модель в формате .gguf и выберите её файл.</p>
+                  <div class="setup__actions">
+                    <button class="button button--primary" id="setup-pick" type="button">
+                      Выбрать файл модели
+                    </button>
+                    <button class="button button--quiet" id="setup-settings" type="button">
+                      Настройки
+                    </button>
+                  </div>
+                </div>
+              </li>
+            </ol>
+
+            <p class="setup__error" id="setup-error" hidden role="alert"></p>
+            <p class="setup__hint">
+              Модели .gguf: <code>huggingface.co/models?library=gguf</code>
+            </p>
+            <p class="setup__hint">
+              Слои GPU и контекст можно изменить в «Настройках».
+            </p>
+          </section>
+
+          <section class="loading" id="loading" hidden>
+            <div>
+              <h2>Запускаю модель</h2>
+              <p>Это может занять немного времени.</p>
+            </div>
+          </section>
+
+          <section class="error-state" id="error-state" hidden>
+            <h2>Модель не запустилась</h2>
+            <p class="error-state__detail" id="error-detail"></p>
+            <p class="error-state__hint">
+              Проверьте llama-server в PATH и путь к файлу модели.
+            </p>
+            <div class="error-state__actions">
+              <button class="button button--primary" id="retry-llm" type="button">
+                Повторить запуск
+              </button>
+              <button class="button button--quiet" id="error-settings" type="button">
+                Настройки
+              </button>
+            </div>
+          </section>
+
+          <div class="empty" id="empty" hidden>
+            <p class="empty__title">О чём поговорим?</p>
+            <p class="empty__hint">Голосовой помощник на локальной модели</p>
+          </div>
+        </main>
+
+        <form class="composer" id="composer">
+          <div class="composer__field">
+            <input
+              class="composer__input"
+              id="message"
+              name="message"
+              type="text"
+              placeholder="Сообщение"
+              aria-label="Сообщение"
+              autocomplete="off"
+            />
+            <button
+              class="composer__send"
+              id="send"
+              type="submit"
+              aria-label="Отправить"
+              disabled
+            >
+              <svg
+                class="icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 19V5M5 12l7-7 7 7" />
+              </svg>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <dialog class="settings" id="settings" tabindex="-1" aria-labelledby="settings-title">
+      <form class="settings__form" id="settings-form">
+        <header class="settings__header">
+          <h2 id="settings-title">Настройки</h2>
+          <button
+            class="icon-button"
+            id="settings-close"
+            type="button"
+            aria-label="Закрыть"
+          >
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </header>
+
+        <section class="settings__section">
+          <h3>Локальная модель</h3>
+          <div class="field">
+            <label class="field__label" for="model-path">Файл модели</label>
+            <div class="field__controls">
+              <input
+                class="field__input"
+                id="model-path"
+                type="text"
+                placeholder="Путь к файлу .gguf"
+                autocomplete="off"
+              />
+              <button class="button button--quiet" id="model-browse" type="button">
+                Выбрать
+              </button>
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span class="field__label">Слои на GPU</span>
+              <input
+                class="field__input"
+                id="gpu-layers"
+                type="number"
+                min="0"
+                step="1"
+                inputmode="numeric"
+              />
+            </label>
+            <label class="field">
+              <span class="field__label">Контекст</span>
+              <input
+                class="field__input"
+                id="context-size"
+                type="number"
+                min="512"
+                step="128"
+                inputmode="numeric"
+              />
+            </label>
+          </div>
+          <p class="hint">Слои GPU: 0 — только CPU, 99 — все слои на GPU.</p>
+          <p class="hint">
+            Модели .gguf: <code>huggingface.co/models?library=gguf</code>
+          </p>
+          <p class="hint">Для запуска нужен llama-server в PATH.</p>
+        </section>
+
+        <p class="form-status" id="form-status" role="status"></p>
+
+        <div class="settings__actions">
+          <button class="button button--quiet" id="settings-cancel" type="button">
+            Отмена
+          </button>
+          <button class="button button--primary" id="settings-save" type="submit">
+            Сохранить
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <template id="typing-template">
+      <article class="message message--assistant message--typing" aria-label="ZoKy думает">
+        <span class="typing" aria-hidden="true">
+          <span></span>
+          <span></span>
+          <span></span>
+        </span>
+      </article>
+    </template>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>
