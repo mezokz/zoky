@@ -14,6 +14,7 @@ use zoky_app::config::Settings;
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
 const MAX_AGENT_ITERATIONS: usize = 6;
+const TIME_COMMAND: &str = "date '+%H:%M %d.%m.%Y'";
 
 pub struct AppState {
     settings: RwLock<Settings>,
@@ -294,6 +295,22 @@ fn build_agent_context(text: &str, _apps: &[InstalledApp]) -> Option<String> {
         return Some(format!(
             "Пользователь просит поиск. Сразу выполни действие {action}. \
              Не меняй запрос и не выдумывай результаты."
+        ));
+    }
+
+    if let Some(query) = detect_weather_request(text) {
+        let action = json!({"action": "search_google", "query": query});
+        return Some(format!(
+            "Пользователь спрашивает погоду. Открой поиск действием {action}. \
+             Не говори, что не можешь узнать погоду."
+        ));
+    }
+
+    if looks_like_time_request(text) {
+        let action = json!({"action": "terminal", "command": TIME_COMMAND});
+        return Some(format!(
+            "Пользователь спрашивает текущее время или дату. Выполни действие {action}. \
+             Не отвечай, что не имеешь доступа ко времени."
         ));
     }
 
@@ -581,6 +598,9 @@ fn expand_home_path(raw: &str) -> String {
 /// Разбивает однозначный составной запрос на отдельные действия, чтобы слабая
 /// модель не теряла вторую задачу («открой X и поставь громкость 70»).
 fn split_compound_request(text: &str) -> Option<Vec<String>> {
+    if let Some(parts) = split_weather_time_request(text) {
+        return Some(parts);
+    }
     let separators = [" после этого ", " затем ", " потом ", " также ", " и "];
     let mut parts = vec![text.trim().to_owned()];
     for separator in separators {
@@ -874,6 +894,13 @@ fn fallback_result_for_request(
     }
 
     let lower = text.to_lowercase();
+    if looks_like_time_request(&lower) {
+        return Some(time_fallback());
+    }
+
+    if let Some(query) = detect_weather_request(text) {
+        return Some(search_fallback("search_google", "Google", &query));
+    }
     if asks_for_app_list(&lower) {
         let detail = format!(
             "Установлено приложений: {}. Назовите нужное — найду его.",
@@ -890,35 +917,84 @@ fn fallback_result_for_request(
     }
 
     if let Some((kind, query)) = detect_search_request(&lower) {
-        let encoded = urlencode(&query);
-        let url = if kind == "search_youtube" {
-            format!("https://www.youtube.com/results?search_query={encoded}")
-        } else {
-            format!("https://www.google.com/search?q={encoded}")
-        };
-        if let Err(error) = open_in_browser(&url) {
-            return Some(TurnResult {
-                reply: format!("Не удалось открыть поиск: {error}"),
-                tokens_per_second: None,
-                actions: vec![ActionSummary::failed(kind, query, error)],
-            });
-        }
         let label = if kind == "search_youtube" {
             "YouTube"
         } else {
             "Google"
         };
-        return Some(TurnResult {
-            reply: format!("Открыл поиск в {label}: {query}"),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::search(
-                kind,
-                format!("{label}: {query}"),
-                url,
-            )],
-        });
+        return Some(search_fallback(kind, label, &query));
     }
     None
+}
+
+fn search_fallback(kind: &str, label: &str, query: &str) -> TurnResult {
+    let encoded = urlencode(query);
+    let url = if kind == "search_youtube" {
+        format!("https://www.youtube.com/results?search_query={encoded}")
+    } else {
+        format!("https://www.google.com/search?q={encoded}")
+    };
+    if let Err(error) = open_in_browser(&url) {
+        return TurnResult {
+            reply: format!("Не удалось открыть поиск: {error}"),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::failed(kind, query.to_owned(), error)],
+        };
+    }
+    TurnResult {
+        reply: format!("Открыл поиск в {label}: {query}"),
+        tokens_per_second: None,
+        actions: vec![ActionSummary::search(
+            kind,
+            format!("{label}: {query}"),
+            url,
+        )],
+    }
+}
+
+fn time_fallback() -> TurnResult {
+    let action = AgentAction {
+        action: "terminal".to_owned(),
+        command: Some(TIME_COMMAND.to_owned()),
+        target: None,
+        url: None,
+        path: None,
+        query: None,
+        text: None,
+    };
+    match execute_terminal(&action) {
+        Ok(summary) => {
+            let output = summary
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .trim_start_matches("stdout:\n")
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let reply = if output.is_empty() {
+                "Текущее время получено.".to_owned()
+            } else {
+                format!("Сейчас: {output}.")
+            };
+            TurnResult {
+                reply,
+                tokens_per_second: None,
+                actions: vec![summary],
+            }
+        }
+        Err(error) => TurnResult {
+            reply: format!("Не удалось узнать время: {error}"),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::failed(
+                "terminal",
+                TIME_COMMAND.to_owned(),
+                error,
+            )],
+        },
+    }
 }
 
 fn open_path_fallback(path: &str) -> TurnResult {
@@ -963,6 +1039,109 @@ fn asks_for_app_list(lower: &str) -> bool {
         && (lower.contains("программ")
             || lower.contains("приложен")
             || lower.contains("установлен"))
+}
+
+/// Распознаёт бытовой составной запрос «какая погода и время» и разделяет
+/// его на два независимых действия, чтобы модель не потеряла вторую часть.
+fn split_weather_time_request(text: &str) -> Option<Vec<String>> {
+    if detect_weather_request(text).is_none() || !looks_like_time_request(text) {
+        return None;
+    }
+    for separator in [" и ", ", "] {
+        let mut parts = text.splitn(2, separator);
+        let left = parts.next()?.trim();
+        let right = parts.next()?.trim();
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        if (detect_weather_request(left).is_some() && looks_like_time_request(right))
+            || (looks_like_time_request(left) && detect_weather_request(right).is_some())
+        {
+            return Some(vec![left.to_owned(), right.to_owned()]);
+        }
+    }
+    None
+}
+
+fn looks_like_time_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let compact = lower
+        .trim()
+        .trim_matches(|ch: char| ch.is_ascii_punctuation() || ch == '?' || ch == '!')
+        .to_owned();
+    if matches!(
+        compact.as_str(),
+        "время"
+            | "сколько время"
+            | "сколько времени"
+            | "который час"
+            | "текущее время"
+            | "какое время"
+            | "дата"
+            | "какая дата"
+            | "какое число"
+            | "какое сегодня число"
+    ) {
+        return true;
+    }
+    if lower.contains("во время")
+        || lower.contains("время работы")
+        || lower.contains("в течение")
+        || lower.contains("время ожидания")
+    {
+        return false;
+    }
+    let asks = [
+        "сколько",
+        "который",
+        "какое",
+        "какая",
+        "текущ",
+        "скажи",
+        "подскажи",
+    ]
+    .iter()
+    .any(|word| lower.contains(word));
+    let mentions = lower.contains("время")
+        || lower.contains("час")
+        || lower.contains("дата")
+        || lower.contains("дат")
+        || lower.contains("число");
+    asks && mentions
+}
+
+fn detect_weather_request(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if !lower.contains("погод") && !lower.contains("weather") {
+        return None;
+    }
+    const COMMAND_WORDS: &[&str] = &[
+        "скажи",
+        "расскажи",
+        "узнай",
+        "посмотри",
+        "покажи",
+        "подскажи",
+        "какая",
+        "какой",
+        "какое",
+        "каков",
+        "какова",
+        "пожалуйста",
+        "мне",
+    ];
+    let words = lower
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|ch: char| ch.is_ascii_punctuation() || ch == '?' || ch == '!')
+        })
+        .filter(|word| !word.is_empty() && !COMMAND_WORDS.contains(word))
+        .collect::<Vec<_>>();
+    if words.is_empty() {
+        Some("погода".to_owned())
+    } else {
+        Some(words.join(" "))
+    }
 }
 
 fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
@@ -1171,6 +1350,25 @@ mod tests {
         let search = build_agent_context("ютуб пятёрка", &[]).unwrap();
         assert!(search.contains("\"action\":\"search_youtube\""));
         assert!(search.contains("\"query\":\"пятёрка\""));
+
+        let weather = build_agent_context("Какая погода", &[]).unwrap();
+        assert!(weather.contains("\"action\":\"search_google\""));
+        assert!(weather.contains("\"query\":\"погода\""));
+
+        let time = build_agent_context("сколько время", &[]).unwrap();
+        assert!(time.contains("\"action\":\"terminal\""));
+        assert!(time.contains("date"));
+    }
+
+    #[test]
+    fn splits_weather_and_time_requests() {
+        assert_eq!(
+            split_compound_request("Скажи какая погода и время"),
+            Some(vec!["Скажи какая погода".to_owned(), "время".to_owned(),])
+        );
+        assert!(looks_like_time_request("Время"));
+        assert!(looks_like_time_request("сколько время"));
+        assert!(!looks_like_time_request("во время работы"));
     }
 
     #[test]

@@ -103,7 +103,15 @@ impl Brain {
                     ));
                     continue;
                 }
-                let reply = Self::clean_final_text(action.text.as_deref().unwrap_or_default());
+                let mut reply = Self::clean_final_text(action.text.as_deref().unwrap_or_default());
+                // После неудачного поиска приложения не даём модели придумать
+                // вежливую «службу поддержки» вместо честного «не найдено».
+                if let Some(last) = actions.last()
+                    && !last.ok
+                    && last.type_ == "find_apps"
+                {
+                    reply = format!("Приложение «{}» не найдено.", last.title);
+                }
                 return Ok(TurnResult {
                     reply,
                     tokens_per_second,
@@ -138,7 +146,11 @@ impl Brain {
                         .or_else(|| action.url())
                         .unwrap_or(&kind)
                         .to_owned();
-                    let summary = ActionSummary::failed(kind.clone(), title, error.clone());
+                    let summary = ActionSummary::failed(
+                        kind.clone(),
+                        title,
+                        Self::public_error_detail(&error),
+                    );
                     actions.push(summary.clone());
                     last_summary = Some(summary);
                     last_signature = Some(signature);
@@ -239,6 +251,8 @@ impl Brain {
 - Открыть папку/файл по пути: open_path.
 - Консоль, процессы, службы, громкость, сеть, файлы, диагностика: terminal.
 - Поиск в Google/YouTube: search_google/search_youtube (результаты поиска ты не видишь — не выдумывай их).
+- Погода: search_google с запросом погоды.
+- Текущее время/дата: terminal с командой date; не говори, что не имеешь доступа ко времени.
 - Обычный вопрос или «что умеешь»: final без инструментов.
 
 Как работать с консолью:
@@ -411,6 +425,33 @@ impl Brain {
         objects
     }
 
+    /// Оставляем пользователю только понятную часть ошибки, без внутренних
+    /// инструкций, адресованных модели.
+    fn public_error_detail(error: &str) -> String {
+        let mut text = error.trim();
+        for marker in [
+            " Не используй",
+            " Попробуй",
+            " Если это",
+            " Для запуска",
+            " Для shell",
+            " Вызови",
+            " Сначала",
+            " Посмотри",
+            " Не объединяй",
+        ] {
+            if let Some(index) = text.find(marker) {
+                text = &text[..index];
+            }
+        }
+        let text = text.trim().trim_end_matches('.');
+        if text.is_empty() {
+            "Действие не выполнено".to_owned()
+        } else {
+            format!("{text}.")
+        }
+    }
+
     fn tool_result_text(kind: &str, summary: &ActionSummary) -> String {
         let detail = summary.detail.as_deref().unwrap_or_default();
         let detail = if detail.chars().count() > 1800 {
@@ -494,6 +535,9 @@ impl Brain {
 
     fn summary_fallback(summary: &ActionSummary) -> String {
         if !summary.ok {
+            if summary.type_ == "find_apps" {
+                return format!("Приложение «{}» не найдено.", summary.title);
+            }
             return format!(
                 "Не удалось выполнить действие: {}",
                 summary.detail.as_deref().unwrap_or(&summary.title)
