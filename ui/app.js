@@ -334,6 +334,7 @@ function removeTyping() {
 const ACTION_META = {
   app: { label: "Запуск приложения", icon: "▶" },
   run_command: { label: "Запуск приложения", icon: "▶" },
+  close_app: { label: "Закрытие приложения", icon: "■" },
   find_apps: { label: "Поиск приложения", icon: "⌕" },
   terminal: { label: "Терминал", icon: ">_" },
   open_path: { label: "Открыть путь", icon: "↗" },

@@ -1131,6 +1131,11 @@ input:focus-visible {
   color: #9ee0b3;
 }
 
+.actions-summary__item[data-kind="close_app"] .actions-summary__icon {
+  border-color: color-mix(in srgb, #ffad8a 35%, transparent);
+  color: #ffc0a3;
+}
+
 .actions-summary__item[data-kind="find_apps"] .actions-summary__icon,
 .actions-summary__item[data-kind="list_apps"] .actions-summary__icon {
   border-color: color-mix(in srgb, #d7b3ff 30%, transparent);

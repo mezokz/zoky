@@ -1,6 +1,8 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -23,6 +25,8 @@ struct PendingClarification {
     /// Короткий фрагмент диалога: исходный запрос, вопрос ассистента и ответы.
     /// Используется только на следующем ходу и затем очищается.
     history: Vec<ChatMessage>,
+    /// Если уточнение связано с закрытием приложения, здесь лежат варианты.
+    close_options: Option<Vec<String>>,
 }
 
 pub struct AppState {
@@ -133,8 +137,16 @@ impl AppState {
             .take();
 
         let result = if let Some(pending) = previous.as_ref() {
-            // Ответ на уточнение: в модель уходит короткий фрагмент диалога.
-            self.send_message_single(text, &pending.history).await
+            if let Some(options) = pending.close_options.as_ref() {
+                // Уточнение по закрытию приложения разрешаем сразу, без модели:
+                // пользователь мог ответить названием, «первое» или «да».
+                let query = resolve_clarification_choice(text, options);
+                let apps = list_installed_apps();
+                Ok(self.close_request_result(&query, text, &apps, pending.history.clone()))
+            } else {
+                // Ответ на уточнение: в модель уходит короткий фрагмент диалога.
+                self.send_message_single(text, &pending.history).await
+            }
         } else if let Some(parts) = split_compound_request(text) {
             let mut combined = TurnResult {
                 reply: String::new(),
@@ -186,17 +198,28 @@ impl AppState {
         };
 
         if asks_for_clarification(&result) {
-            let mut history = previous.map(|pending| pending.history).unwrap_or_default();
-            history.push(ChatMessage::user(text));
-            history.push(ChatMessage::assistant(result.reply.trim().to_owned()));
-            if history.len() > MAX_CLARIFICATION_MESSAGES {
-                history = history[history.len() - MAX_CLARIFICATION_MESSAGES..].to_vec();
-            }
-            *self
+            // Детерминированные уточнения (закрытие приложения) уже сами
+            // сохранили варианты и историю — не перезаписываем их.
+            let needs_store = self
                 .pending_clarification
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()) =
-                Some(PendingClarification { history });
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none();
+            if needs_store {
+                let mut history = previous.map(|pending| pending.history).unwrap_or_default();
+                history.push(ChatMessage::user(text));
+                history.push(ChatMessage::assistant(result.reply.trim().to_owned()));
+                if history.len() > MAX_CLARIFICATION_MESSAGES {
+                    history = history[history.len() - MAX_CLARIFICATION_MESSAGES..].to_vec();
+                }
+                *self
+                    .pending_clarification
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(PendingClarification {
+                    history,
+                    close_options: None,
+                });
+            }
         }
 
         Ok(result)
@@ -215,6 +238,14 @@ impl AppState {
         let brain = Brain::new(client);
 
         let apps = list_installed_apps();
+
+        // Закрытие приложения — однозначный сценарий: ищем по названию,
+        // при неоднозначности переспрашиваем, затем завершаем найденные процессы.
+        if history.is_empty()
+            && let Some(query) = detect_close_app_request(text)
+        {
+            return Ok(self.close_request_result(&query, text, &apps, Vec::new()));
+        }
 
         // Простые задачи про дату и Новый год решаем через terminal сразу:
         // маленькая модель часто путает арифметику дат, а агенту всё равно
@@ -254,6 +285,7 @@ impl AppState {
                 "find_apps" => execute_find_apps(action, &apps),
                 "terminal" => execute_terminal(action),
                 "run_command" => execute_run_command(action, &apps),
+                "close_app" => execute_close_app(action, &apps),
                 "open_path" => execute_open_path(action),
                 "list_apps" => execute_list_apps(&apps),
                 "open_url" => execute_open_url(action),
@@ -286,6 +318,46 @@ impl AppState {
             tokens_per_second: result.tokens_per_second,
         });
         Ok(result)
+    }
+
+    /// Выполняет запрос на закрытие приложения. При неоднозначности сохраняет
+    /// короткий диалог и варианты, чтобы следующий ответ пользователя сразу
+    /// продолжил именно это действие.
+    fn close_request_result(
+        &self,
+        query: &str,
+        user_text: &str,
+        apps: &[InstalledApp],
+        mut history: Vec<ChatMessage>,
+    ) -> TurnResult {
+        let resolution = resolve_close_query(query, apps);
+        if let CloseResolution::Ask { question, options } = resolution {
+            let result = clarification_turn(question);
+            history.push(ChatMessage::user(user_text));
+            history.push(ChatMessage::assistant(result.reply.clone()));
+            if history.len() > MAX_CLARIFICATION_MESSAGES {
+                history = history[history.len() - MAX_CLARIFICATION_MESSAGES..].to_vec();
+            }
+            *self
+                .pending_clarification
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(PendingClarification {
+                history,
+                close_options: Some(options),
+            });
+            return result;
+        }
+
+        let result = match resolution {
+            CloseResolution::App(app) => close_app_result(&app, query),
+            CloseResolution::ProcessQuery(query) => close_process_query_result(&query),
+            CloseResolution::Ask { .. } => unreachable!(),
+        };
+        *self
+            .pending_clarification
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        result
     }
 
     fn ready_base_url(&self) -> Result<String, String> {
@@ -436,6 +508,14 @@ fn build_agent_context(text: &str, apps: &[InstalledApp]) -> Option<String> {
              Если процесс найден, следующим действием останови его через terminal \
              (`pkill -f` или `kill PID`). Если это systemd/служба — используй systemctl, \
              не убивай PID 1. Не используй pactl, find_apps и run_command."
+        ));
+    }
+
+    if let Some(query) = detect_close_app_request(text) {
+        let action = json!({"action": "close_app", "query": query});
+        return Some(format!(
+            "Пользователь просит закрыть приложение («{query}»). Выполни действие {action}. \
+             Если приложение неоднозначно — сначала ask. Не убивай процессы вручную через terminal."
         ));
     }
 
@@ -590,6 +670,423 @@ fn extract_percentage(text: &str) -> Option<u32> {
     }
     let value: u32 = digits.parse().ok()?;
     (value <= 150).then_some(value)
+}
+
+#[derive(Debug)]
+enum CloseResolution {
+    App(InstalledApp),
+    ProcessQuery(String),
+    Ask {
+        question: String,
+        options: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RunningProcess {
+    pid: i32,
+}
+
+fn resolve_close_query(query: &str, apps: &[InstalledApp]) -> CloseResolution {
+    let query = query.trim();
+    let matches = find_matching_apps_with_confidence(query, apps);
+    if matches.is_empty() {
+        return CloseResolution::ProcessQuery(query.to_owned());
+    }
+
+    let exact = matches
+        .iter()
+        .filter(|item| item.exact_name)
+        .collect::<Vec<_>>();
+    if exact.len() == 1 {
+        return CloseResolution::App(exact[0].app.clone());
+    }
+    if exact.len() > 1
+        && exact
+            .iter()
+            .all(|item| item.app.command == exact[0].app.command)
+    {
+        return CloseResolution::App(exact[0].app.clone());
+    }
+    if matches.len() == 1 && matches[0].name_match {
+        return CloseResolution::App(matches[0].app.clone());
+    }
+
+    let options = matches
+        .iter()
+        .take(4)
+        .map(|item| item.app.name.clone())
+        .collect::<Vec<_>>();
+    if options.len() == 1 {
+        CloseResolution::Ask {
+            question: format!("Точного совпадения нет. Закрыть «{}»?", options[0]),
+            options,
+        }
+    } else {
+        CloseResolution::Ask {
+            question: format!(
+                "Уточните, какое приложение закрыть: {}?",
+                options
+                    .iter()
+                    .map(|name| format!("«{name}»"))
+                    .collect::<Vec<_>>()
+                    .join(" или ")
+            ),
+            options,
+        }
+    }
+}
+
+fn resolve_clarification_choice(answer: &str, options: &[String]) -> String {
+    let lower = answer.trim().to_lowercase();
+    if options.len() == 1
+        && matches!(
+            lower.trim_matches(|c: char| !c.is_alphanumeric()),
+            "да" | "ага" | "yes" | "ок" | "окей"
+        )
+    {
+        return options[0].clone();
+    }
+    let ordinals: &[(&[&str], usize)] = &[
+        (&["перв", "1"], 0),
+        (&["втор", "2"], 1),
+        (&["трет", "3"], 2),
+        (&["четверт", "4"], 3),
+    ];
+    for (prefixes, index) in ordinals {
+        if prefixes.iter().any(|prefix| lower.contains(prefix))
+            && let Some(option) = options.get(*index)
+        {
+            return option.clone();
+        }
+    }
+    answer.trim().to_owned()
+}
+
+fn close_app_result(app: &InstalledApp, query: &str) -> TurnResult {
+    match close_app_processes(app, query) {
+        Ok(summary) => TurnResult {
+            reply: format!("Закрыто: {}.", summary.title),
+            tokens_per_second: None,
+            actions: vec![summary],
+        },
+        Err(error) => TurnResult {
+            reply: format!("Не удалось закрыть «{}»: {error}", app.name),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::failed("close_app", app.name.clone(), error)],
+        },
+    }
+}
+
+fn close_process_query_result(query: &str) -> TurnResult {
+    match close_processes_by_query(query) {
+        Ok(summary) => TurnResult {
+            reply: format!("Закрыто: {}.", summary.title),
+            tokens_per_second: None,
+            actions: vec![summary],
+        },
+        Err(error) => TurnResult {
+            reply: format!("Приложение «{query}» не найдено или не запущено."),
+            tokens_per_second: None,
+            actions: vec![ActionSummary::failed("close_app", query.to_owned(), error)],
+        },
+    }
+}
+
+fn execute_close_app(action: &AgentAction, apps: &[InstalledApp]) -> Result<ActionSummary, String> {
+    let query = action
+        .query()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Не указано название приложения для закрытия.".to_owned())?;
+    match resolve_close_query(query, apps) {
+        CloseResolution::App(app) => close_app_processes(&app, query),
+        CloseResolution::ProcessQuery(query) => close_processes_by_query(&query),
+        CloseResolution::Ask { question, .. } => Err(question),
+    }
+}
+
+fn close_app_processes(app: &InstalledApp, query: &str) -> Result<ActionSummary, String> {
+    let candidates = process_candidates_for_app(app, query);
+    let processes = find_processes_by_candidates(&candidates);
+    if processes.is_empty() {
+        return Err(format!("приложение «{}» не запущено", app.name));
+    }
+    let pids = processes.iter().map(|item| item.pid).collect::<Vec<_>>();
+    terminate_processes(&pids)?;
+    Ok(ActionSummary::close_app(
+        app.name.clone(),
+        format!("Завершены процессы: {}", format_pids(&pids)),
+    ))
+}
+
+fn close_processes_by_query(query: &str) -> Result<ActionSummary, String> {
+    let mut candidates = Vec::new();
+    add_process_candidate(&mut candidates, query);
+    let processes = find_processes_by_candidates(&candidates);
+    if processes.is_empty() {
+        return Err(format!("процесс «{query}» не найден"));
+    }
+    let pids = processes.iter().map(|item| item.pid).collect::<Vec<_>>();
+    terminate_processes(&pids)?;
+    Ok(ActionSummary::close_app(
+        query.to_owned(),
+        format!("Завершены процессы: {}", format_pids(&pids)),
+    ))
+}
+
+fn process_candidates_for_app(app: &InstalledApp, query: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    add_process_candidate(&mut candidates, &app.command);
+    add_process_candidate(&mut candidates, &app.name);
+    if let Some(stem) = app
+        .desktop_file
+        .file_stem()
+        .and_then(|value| value.to_str())
+    {
+        add_process_candidate(&mut candidates, stem);
+    }
+    for arg in &app.exec {
+        if arg.starts_with('-') || arg.starts_with("http://") || arg.starts_with("https://") {
+            continue;
+        }
+        add_process_candidate(&mut candidates, arg);
+    }
+    add_process_candidate(&mut candidates, query);
+    candidates
+}
+
+fn add_process_candidate(candidates: &mut Vec<String>, value: &str) {
+    const GENERIC: &[&str] = &[
+        "flatpak",
+        "snap",
+        "sh",
+        "bash",
+        "env",
+        "run",
+        "timeout",
+        "xdgopen",
+        "gio",
+        "python",
+        "python3",
+        "zoky",
+        "llamaserver",
+        "systemd",
+        "dbusdaemon",
+    ];
+    let value = value
+        .trim()
+        .trim_matches(['"', '\'', '«', '»', '(', ')', ',', '!', '?']);
+    if value.is_empty() {
+        return;
+    }
+    let lower = value.to_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    let basename = basename.trim_end_matches(".desktop");
+    let normalized = process_normalize(basename);
+    if normalized.len() >= 3 && !GENERIC.contains(&normalized.as_str()) {
+        push_unique(candidates, normalized);
+    }
+    if let Some(last) = basename.rsplit('.').next() {
+        let normalized = process_normalize(last);
+        if normalized.len() >= 3 && !GENERIC.contains(&normalized.as_str()) {
+            push_unique(candidates, normalized);
+        }
+    }
+    // Для команд вида «/opt/App/App --flag» добавляем имя файла из пути.
+    if let Some(filename) = Path::new(value).file_name().and_then(|name| name.to_str()) {
+        let normalized = process_normalize(filename);
+        if normalized.len() >= 3 && !GENERIC.contains(&normalized.as_str()) {
+            push_unique(candidates, normalized);
+        }
+    }
+}
+
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !values.iter().any(|item| item == &value) {
+        values.push(value);
+    }
+}
+
+fn process_normalize(value: &str) -> String {
+    value
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
+}
+
+fn find_processes_by_candidates(candidates: &[String]) -> Vec<RunningProcess> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let self_pid = std::process::id() as i32;
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let comm = process_normalize(comm.trim());
+        let exe = fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_owned()))
+            .map(|name| process_normalize(&name.to_string_lossy()))
+            .unwrap_or_default();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| process_normalize(&String::from_utf8_lossy(part)))
+            .collect::<Vec<_>>();
+
+        let matched = candidates.iter().any(|candidate| {
+            comm == *candidate || exe == *candidate || args.iter().any(|arg| arg == candidate)
+        });
+        if matched {
+            found.push(RunningProcess { pid });
+        }
+    }
+    found
+}
+
+fn terminate_processes(pids: &[i32]) -> Result<(), String> {
+    for &pid in pids {
+        // SAFETY: kill — обычный системный вызов; PID проверен по /proc.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline {
+        if pids
+            .iter()
+            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    for &pid in pids {
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            // SAFETY: завершаем только те PID, которые нашли по имени приложения.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_pids(pids: &[i32]) -> String {
+    pids.iter()
+        .map(|pid| pid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn detect_close_app_request(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if lower.contains("процесс")
+        || lower.contains("process")
+        || lower.contains("служб")
+        || lower.contains("systemctl")
+        || lower.contains("pgrep")
+        || lower.contains("pkill")
+        || lower.contains("kill")
+    {
+        return None;
+    }
+
+    const CLOSE_VERBS: &[&str] = &[
+        "закрой",
+        "закрыть",
+        "закрывай",
+        "выключи",
+        "выключить",
+        "останови приложение",
+        "остановить приложение",
+        "заверши приложение",
+        "завершить приложение",
+        "close",
+        "quit",
+        "terminate",
+    ];
+    if !CLOSE_VERBS.iter().any(|verb| lower.contains(verb)) {
+        return None;
+    }
+    extract_close_target(text)
+}
+
+fn extract_close_target(text: &str) -> Option<String> {
+    let mut value = text
+        .trim()
+        .trim_matches(['"', '\'', '«', '»', '.', '!', '?', ','])
+        .trim()
+        .to_owned();
+
+    const VERBS: &[&str] = &[
+        "пожалуйста",
+        "закрой",
+        "закрыть",
+        "закрывай",
+        "выключи",
+        "выключить",
+        "останови",
+        "остановить",
+        "заверши",
+        "завершить",
+        "close",
+        "quit",
+        "terminate",
+    ];
+    const NOUNS: &[&str] = &["приложение", "программу", "app", "application"];
+
+    loop {
+        let mut changed = false;
+        for word in VERBS.iter().chain(NOUNS.iter()) {
+            if let Some(rest) = strip_leading_word(&value, word) {
+                value = rest.trim_start_matches([' ', ',', ':', '-']).to_owned();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let value = value
+        .trim()
+        .trim_matches(['"', '\'', '«', '»', '.', '!', '?', ','])
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn strip_leading_word<'a>(value: &'a str, word: &str) -> Option<&'a str> {
+    let end = word.len();
+    if !value.is_char_boundary(end) {
+        return None;
+    }
+    let head = &value[..end];
+    if head.to_lowercase() == word.to_lowercase() {
+        Some(&value[end..])
+    } else {
+        None
+    }
 }
 
 fn execute_run_command(
@@ -859,6 +1356,10 @@ fn clause_starts_with_action(clause: &str) -> bool {
         "открыть",
         "запусти",
         "запустить",
+        "закрой",
+        "закрыть",
+        "выключи",
+        "выключить",
         "поставь",
         "поставить",
         "сделай",
@@ -891,6 +1392,10 @@ fn looks_like_compound_request(request: &str) -> bool {
         "открыть",
         "запусти",
         "запустить",
+        "закрой",
+        "закрыть",
+        "выключи",
+        "выключить",
         "поставь",
         "поставить",
         "сделай",
@@ -1434,6 +1939,10 @@ fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
         "открыть",
         "запусти",
         "запустить",
+        "закрой",
+        "закрыть",
+        "выключи",
+        "выключить",
         "включи",
         "посмотри",
         "смотреть",
@@ -1662,6 +2171,87 @@ mod tests {
         assert!(result.reply.contains("Новый год"));
         assert!(result.reply.contains("Сегодня"));
         assert!(result.reply.contains("дн."));
+    }
+
+    #[test]
+    fn detects_close_app_requests_and_keeps_process_requests_separate() {
+        assert_eq!(
+            detect_close_app_request("Закрой дискорд"),
+            Some("дискорд".to_owned())
+        );
+        assert_eq!(
+            detect_close_app_request("закрой приложение Discord"),
+            Some("Discord".to_owned())
+        );
+        assert_eq!(detect_close_app_request("Останови процесс discord"), None);
+    }
+
+    #[test]
+    fn ambiguous_close_asks_and_resolves_choice() {
+        let apps = vec![
+            InstalledApp {
+                name: "Manage Printing".into(),
+                aliases: vec![
+                    "Manage Printing".into(),
+                    "Настройка печати".into(),
+                    "cups".into(),
+                ],
+                command: "cups".into(),
+                description: Some("Настройка CUPS".into()),
+                keywords: Vec::new(),
+                exec: vec!["xdg-open".into(), "http://localhost:631/".into()],
+                desktop_file: PathBuf::from("cups.desktop"),
+            },
+            InstalledApp {
+                name: "Громкость".into(),
+                aliases: vec!["Громкость".into(), "pavucontrol".into()],
+                command: "pavucontrol".into(),
+                description: Some("Настройка уровня громкости".into()),
+                keywords: Vec::new(),
+                exec: vec!["pavucontrol".into()],
+                desktop_file: PathBuf::from("pavucontrol.desktop"),
+            },
+        ];
+        match resolve_close_query("настройки", &apps) {
+            CloseResolution::Ask { question, options } => {
+                assert!(question.contains("закрыть"));
+                assert_eq!(options.len(), 2);
+                assert_eq!(resolve_clarification_choice("первое", &options), options[0]);
+            }
+            other => panic!("expected ambiguous close, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn close_app_finds_process_and_kills_it() {
+        let mut child = Command::new("bash")
+            .args(["-c", "exec -a zokycloseprobe sleep 30"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+
+        let app = InstalledApp {
+            name: "Zoky Close Probe".into(),
+            aliases: vec!["Zoky Close Probe".into(), "zokycloseprobe".into()],
+            command: "zokycloseprobe".into(),
+            description: None,
+            keywords: Vec::new(),
+            exec: vec!["zokycloseprobe".into()],
+            desktop_file: PathBuf::from("zokycloseprobe.desktop"),
+        };
+        let action = AgentAction {
+            action: "close_app".to_owned(),
+            command: None,
+            target: None,
+            url: None,
+            path: None,
+            query: Some("Zoky Close Probe".to_owned()),
+            text: None,
+        };
+        let summary = execute_close_app(&action, &[app]).unwrap();
+        assert_eq!(summary.type_, "close_app");
+        let status = child.wait().unwrap();
+        assert!(!status.success());
     }
 
     #[test]

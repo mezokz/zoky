@@ -294,6 +294,7 @@ impl Brain {
 - terminal — поле command: выполнить shell-команду и получить stdout/stderr/код.
 - find_apps — поле query: найти установленное приложение.
 - run_command — поле command: запустить приложение точной командой из find_apps.
+- close_app — поле query: найти запущенное приложение по названию и закрыть его процесс.
 - open_path — поле path: открыть файл или папку.
 - open_url — поле url: открыть сайт.
 - search_google — поле query: открыть поиск Google.
@@ -308,10 +309,11 @@ impl Brain {
 3. Для времени, дат, вычислений, файлов, процессов, служб и диагностики используй terminal. Можно вызывать его несколько раз, пока данных не хватит.
 4. Если запрос неоднозначен, не хватает параметра или подходят несколько приложений — вызови ask с одним коротким вопросом. Не угадывай.
 5. Приложение: find_apps → run_command с точной командой из результата. Shell-команды и пайпы — только terminal.
-6. Сайт или сервис: open_url. Если адрес неизвестен — ask.
-7. Процессы: сначала pgrep/ps, затем отдельным действием pkill/kill. Службы: systemctl. Не убивай PID 1.
-8. Если инструмент вернул ошибку — не повторяй то же действие; исправь команду или верни final с честным ответом.
-9. final.text — одно короткое предложение, без JSON и технических деталей. Не повторяй уже выполненное действие.
+6. Закрыть приложение: close_app с названием. Если подходят несколько — сначала ask.
+7. Сайт или сервис: open_url. Если адрес неизвестен — ask.
+8. Процессы: сначала pgrep/ps, затем отдельным действием pkill/kill. Службы: systemctl. Не убивай PID 1.
+9. Если инструмент вернул ошибку — не повторяй то же действие; исправь команду или верни final с честным ответом.
+10. final.text — одно короткое предложение, без JSON и технических деталей. Не повторяй уже выполненное действие.
 
 Значения полей бери из запроса и результатов инструментов. Не пиши вместо них шаблонные слова.
 "#
@@ -575,6 +577,12 @@ impl Brain {
                  Иначе выполни следующее действие. Ответь только JSON.",
                 summary.title, summary.title
             ),
+            "close_app" => format!(
+                "close_app: приложение «{}» закрыто. \
+                 Если задач больше нет — верни final коротко: «Закрыто: {}». \
+                 Иначе выполни следующее действие. Ответь только JSON.",
+                summary.title, summary.title
+            ),
             "open_path" => format!(
                 "open_path: путь «{}» открыт. \
                  Если задач больше нет — верни final коротко: «Открыл: {}». \
@@ -615,6 +623,7 @@ impl Brain {
             "find_apps" => "Не удалось выбрать приложение. Уточните название.".to_owned(),
             "terminal" => "Команда выполнена.".to_owned(),
             "run_command" | "app" => format!("Готово: {} запущено.", summary.title),
+            "close_app" => format!("Закрыто: {}.", summary.title),
             "search_youtube" | "search_google" | "search" => {
                 format!("Открыл поиск: {}", summary.title)
             }
@@ -726,6 +735,16 @@ impl ActionSummary {
         }
     }
 
+    pub fn close_app(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "close_app".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
     pub fn ask(text: impl Into<String>) -> Self {
         Self {
             type_: "ask".to_owned(),
@@ -806,6 +825,14 @@ impl AgentAction {
                 "find_apps".to_owned()
             }
             "запустить_приложение" => "run_command".to_owned(),
+            "close_app"
+            | "close_application"
+            | "quit_app"
+            | "stop_app"
+            | "kill_app"
+            | "закрыть_приложение"
+            | "закрой_приложение"
+            | "закрытие_приложения" => "close_app".to_owned(),
             "открыть_путь" | "открыть_папку" => "open_path".to_owned(),
             "открыть_ссылку" | "открыть_сайт" => "open_url".to_owned(),
             "поиск_google" | "гугл" => "search_google".to_owned(),
@@ -842,7 +869,7 @@ impl AgentAction {
             "run_command" | "terminal" => self.command(),
             "open_path" => self.path(),
             "open_url" => self.url(),
-            "search_google" | "search_youtube" | "find_apps" => self.query(),
+            "search_google" | "search_youtube" | "find_apps" | "close_app" => self.query(),
             _ => None,
         }
         .unwrap_or("")
@@ -955,6 +982,7 @@ mod tests {
             "terminal",
             "find_apps",
             "run_command",
+            "close_app",
             "open_url",
             "ask",
             "final",
