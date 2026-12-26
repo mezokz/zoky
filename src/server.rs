@@ -35,13 +35,9 @@ impl LlamaServer {
 
         if gpu_layers > 0 {
             match gpu_offloading_available(&llama_server) {
-                Ok(false) => {
-                    return Err(ServerError::GpuUnavailable(gpu_layers));
-                }
                 Ok(true) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "не удалось проверить GPU-устройства llama-server");
-                }
+                Ok(false) => return Err(ServerError::GpuUnavailable(gpu_layers)),
+                Err(error) => return Err(ServerError::GpuCheck(error)),
             }
         }
 
@@ -359,9 +355,13 @@ pub enum ServerError {
     #[error("файл модели не найден: {0}")]
     ModelMissing(String),
     #[error(
-        "gpu_layers = {0} запрошен, но llama-server не видит GPU-устройств; установите gpu_layers = 0 в настройках модели"
+        "GPU недоступен: запрошено слоёв — {0}, но llama-server не нашёл ни одного GPU-устройства. Установите Vulkan/CUDA-сборку llama.cpp (или укажите её через ZOKY_LLAMA_SERVER), либо поставьте «Слои на GPU» = 0"
     )]
     GpuUnavailable(u32),
+    #[error(
+        "не удалось проверить GPU-устройства llama-server: {0}. Поставьте «Слои на GPU» = 0 или используйте Vulkan/CUDA-сборку llama.cpp"
+    )]
+    GpuCheck(String),
     #[error("llama-server не найден. Установите llama.cpp и добавьте llama-server в PATH")]
     NotFound,
     #[error("не удалось подобрать свободный порт: {0}")]

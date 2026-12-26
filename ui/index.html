@@ -119,8 +119,8 @@
             <h2>Модель не запустилась</h2>
             <p class="error-state__detail" id="error-detail"></p>
             <p class="error-state__hint">
-              Проверьте подключение к интернету и путь к файлу модели.
-              llama-server устанавливается автоматически.
+              Для CPU поставьте «Слои на GPU» = 0. Для GPU нужна
+              Vulkan/CUDA-сборка llama-server.
             </p>
             <div class="error-state__actions">
               <button class="button button--primary" id="retry-llm" type="button">
@@ -240,7 +240,10 @@
               />
             </label>
           </div>
-          <p class="hint">Слои GPU: 0 — только CPU, 99 — все слои на GPU.</p>
+          <p class="hint">
+            Слои GPU: 0 — только CPU, 99 — все слои на GPU (нужна
+            Vulkan/CUDA-сборка llama-server).
+          </p>
           <p class="hint">Папка моделей по умолчанию: <code>~/zoky/models</code>.</p>
           <p class="hint">
             Модели .gguf: <code>huggingface.co/models?library=gguf</code>

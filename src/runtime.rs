@@ -13,10 +13,20 @@ const DOWNLOAD_ARCHIVE: &str = ".llama-server.tar.gz";
 /// Скачивает официальный Linux-бинарник llama-server в `~/zoky/runtime`,
 /// если его ещё нет ни в PATH, ни в локальной папке приложения.
 pub async fn provision_llama_server(
+    want_gpu: bool,
     progress: impl Fn(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
+    let runtime_dir = crate::config::runtime_dir()
+        .map_err(|error| format!("Не удалось определить папку для llama-server: {error}"))?;
+    let managed_binary = runtime_dir.join(LLAMA_SERVER_BINARY);
+
     if let Some(path) = crate::server::find_llama_server() {
-        return Ok(path);
+        let managed = path == managed_binary;
+        let backend_is_gpu = fs::read_to_string(runtime_dir.join(".backend"))
+            .is_ok_and(|backend| backend.trim() == "vulkan");
+        if !managed || !want_gpu || backend_is_gpu {
+            return Ok(path);
+        }
     }
 
     if !cfg!(target_os = "linux") {
@@ -36,8 +46,6 @@ pub async fn provision_llama_server(
         }
     };
 
-    let runtime_dir = crate::config::runtime_dir()
-        .map_err(|error| format!("Не удалось определить папку для llama-server: {error}"))?;
     let root = runtime_dir
         .parent()
         .ok_or_else(|| "Не удалось определить папку установки llama-server".to_owned())?;
@@ -65,7 +73,17 @@ pub async fn provision_llama_server(
         .json()
         .await
         .map_err(|error| format!("Некорректный ответ GitHub о релизах llama.cpp: {error}"))?;
-    let (asset_name, asset_url) = select_linux_asset(&releases, arch)?;
+    let (asset_name, asset_url) = select_linux_asset(&releases, arch, want_gpu).map_err(
+        |error| {
+            if want_gpu {
+                format!(
+                    "{error}. Установите Vulkan/CUDA-сборку llama.cpp вручную или поставьте «Слои на GPU» = 0"
+                )
+            } else {
+                error
+            }
+        },
+    )?;
 
     let archive_path = root.join(DOWNLOAD_ARCHIVE);
     let part_path = root.join(format!("{DOWNLOAD_ARCHIVE}.part"));
@@ -155,6 +173,13 @@ pub async fn provision_llama_server(
             fs::set_permissions(&installed, permissions)
                 .map_err(|error| format!("Не удалось сделать llama-server исполняемым: {error}"))?;
         }
+        let backend = if asset_name.contains("-vulkan-") {
+            "vulkan"
+        } else {
+            "cpu"
+        };
+        fs::write(runtime_dir.join(".backend"), backend)
+            .map_err(|error| format!("Не удалось сохранить тип сборки llama-server: {error}"))?;
         Ok::<PathBuf, String>(installed)
     })();
 
@@ -165,8 +190,16 @@ pub async fn provision_llama_server(
     result
 }
 
-fn select_linux_asset(releases: &Value, arch: &str) -> Result<(String, String), String> {
-    let suffix = format!("-bin-ubuntu-{arch}.tar.gz");
+fn select_linux_asset(
+    releases: &Value,
+    arch: &str,
+    want_gpu: bool,
+) -> Result<(String, String), String> {
+    let suffix = if want_gpu {
+        format!("-bin-ubuntu-vulkan-{arch}.tar.gz")
+    } else {
+        format!("-bin-ubuntu-{arch}.tar.gz")
+    };
     let releases = releases
         .as_array()
         .ok_or_else(|| "GitHub вернул не список релизов".to_owned())?;
@@ -248,8 +281,22 @@ mod tests {
                 {"name": "llama-b1-bin-ubuntu-x64.tar.gz", "browser_download_url": "plain"}
             ]
         }]);
-        let (name, url) = select_linux_asset(&releases, "x64").expect("asset");
+        let (name, url) = select_linux_asset(&releases, "x64", false).expect("asset");
         assert_eq!(name, "llama-b1-bin-ubuntu-x64.tar.gz");
         assert_eq!(url, "plain");
+    }
+
+    #[test]
+    fn selects_vulkan_asset_when_gpu_is_requested() {
+        let releases = json!([{
+            "draft": false,
+            "assets": [
+                {"name": "llama-b1-bin-ubuntu-x64.tar.gz", "browser_download_url": "cpu"},
+                {"name": "llama-b1-bin-ubuntu-vulkan-x64.tar.gz", "browser_download_url": "vulkan"}
+            ]
+        }]);
+        let (name, url) = select_linux_asset(&releases, "x64", true).expect("asset");
+        assert_eq!(name, "llama-b1-bin-ubuntu-vulkan-x64.tar.gz");
+        assert_eq!(url, "vulkan");
     }
 }

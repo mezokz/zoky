@@ -112,7 +112,10 @@ impl AppState {
         }
 
         self.set_status(LlmStatus::Starting);
-        if let Err(error) = zoky_app::runtime::provision_llama_server(|_, _| {}).await {
+        if let Err(error) =
+            zoky_app::runtime::provision_llama_server(settings.local.gpu_layers > 0, |_, _| {})
+                .await
+        {
             tracing::error!(error = %error, "failed to provision llama-server");
             self.set_status(LlmStatus::Error(error));
             return;
