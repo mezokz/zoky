@@ -633,7 +633,7 @@ async function checkLlamaServer() {
     const available = await invoke("check_llama_server");
     llamaServerState.textContent = available
       ? "llama-server найден"
-      : "llama-server не найден — установите llama.cpp и добавьте его в PATH";
+      : "llama-server не найден — он будет установлен автоматически при запуске";
     llamaServerState.dataset.ok = String(available);
   } catch (error) {
     llamaServerState.textContent = `Не удалось проверить llama-server: ${String(error)}`;

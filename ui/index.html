@@ -119,7 +119,8 @@
             <h2>Модель не запустилась</h2>
             <p class="error-state__detail" id="error-detail"></p>
             <p class="error-state__hint">
-              Проверьте llama-server в PATH и путь к файлу модели.
+              Проверьте подключение к интернету и путь к файлу модели.
+              llama-server устанавливается автоматически.
             </p>
             <div class="error-state__actions">
               <button class="button button--primary" id="retry-llm" type="button">
@@ -244,7 +245,10 @@
           <p class="hint">
             Модели .gguf: <code>huggingface.co/models?library=gguf</code>
           </p>
-          <p class="hint">Для запуска нужен llama-server в PATH.</p>
+          <p class="hint">
+            llama-server устанавливается автоматически. Свой бинарник можно
+            указать в PATH или переменной ZOKY_LLAMA_SERVER.
+          </p>
         </section>
 
         <p class="form-status" id="form-status" role="status"></p>

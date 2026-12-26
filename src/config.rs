@@ -89,6 +89,12 @@ pub fn default_model_path() -> Result<PathBuf, ConfigError> {
     Ok(models_dir()?.join(DEFAULT_MODEL_FILENAME))
 }
 
+/// Папка, куда приложение устанавливает свой llama-server.
+pub fn runtime_dir() -> Result<PathBuf, ConfigError> {
+    let base_dirs = BaseDirs::new().ok_or(ConfigError::NoHome)?;
+    Ok(base_dirs.home_dir().join("zoky").join("runtime"))
+}
+
 /// Старый каталог моделей: `<папка исполняемого файла>/models`.
 pub fn legacy_models_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;

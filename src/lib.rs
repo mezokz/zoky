@@ -3,6 +3,7 @@ pub mod brain;
 pub mod config;
 pub mod core;
 pub mod llm;
+pub mod runtime;
 pub mod server;
 
 pub use apps::{
