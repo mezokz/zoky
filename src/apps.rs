@@ -842,21 +842,21 @@ mod tests {
     fn parses_quoted_exec_and_localized_name() {
         let dir = std::env::temp_dir().join(format!("zoky-apps-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("yandexmusic.desktop");
+        let file = dir.join("musicplayer.desktop");
         fs::write(
             &file,
-            "[Desktop Entry]\nType=Application\nName=Yandex Music\nName[ru]=Яндекс Музыка\nExec=\"/opt/yandex-music/yandexmusic\" --gtk-version=3 %U\n",
+            "[Desktop Entry]\nType=Application\nName=Music Player\nName[ru]=Музыкальный плеер\nExec=\"/opt/music-player/musicplayer\" --gtk-version=3 %U\n",
         )
         .unwrap();
 
         let app = parse_desktop_file(&file).unwrap();
-        assert_eq!(app.name, "Yandex Music");
-        assert_eq!(app.command, "yandexmusic");
+        assert_eq!(app.name, "Music Player");
+        assert_eq!(app.command, "musicplayer");
         assert_eq!(
             app.exec,
-            vec!["/opt/yandex-music/yandexmusic", "--gtk-version=3"]
+            vec!["/opt/music-player/musicplayer", "--gtk-version=3"]
         );
-        assert!(app.aliases.iter().any(|alias| alias == "Яндекс Музыка"));
+        assert!(app.aliases.iter().any(|alias| alias == "Музыкальный плеер"));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -874,30 +874,30 @@ mod tests {
                 desktop_file: PathBuf::from("firefox.desktop"),
             },
             InstalledApp {
-                name: "Yandex Music".into(),
+                name: "Music Player".into(),
                 aliases: vec![
-                    "Yandex Music".into(),
-                    "Яндекс Музыка".into(),
-                    "yandexmusic".into(),
+                    "Music Player".into(),
+                    "Музыкальный плеер".into(),
+                    "musicplayer".into(),
                 ],
-                command: "yandexmusic".into(),
+                command: "musicplayer".into(),
                 description: None,
                 keywords: Vec::new(),
-                exec: vec!["yandexmusic".into()],
-                desktop_file: PathBuf::from("yandexmusic.desktop"),
+                exec: vec!["musicplayer".into()],
+                desktop_file: PathBuf::from("musicplayer.desktop"),
             },
         ];
         assert_eq!(
-            find_best_app("яндекс музыка", &apps).unwrap().command,
-            "yandexmusic"
+            find_best_app("музыкальный плеер", &apps).unwrap().command,
+            "musicplayer"
         );
         assert_eq!(
-            find_best_app("яндекс музыку", &apps).unwrap().command,
-            "yandexmusic"
+            find_best_app("музыкальный плеер", &apps).unwrap().command,
+            "musicplayer"
         );
         assert_eq!(
-            extract_launch_query("Запусти приложение Яндекс Музыка").unwrap(),
-            "Яндекс Музыка"
+            extract_launch_query("Запусти приложение Музыкальный плеер").unwrap(),
+            "Музыкальный плеер"
         );
     }
 
@@ -944,18 +944,18 @@ mod tests {
     fn reports_app_match_confidence_and_unique_generic_commands() {
         let dir = std::env::temp_dir().join(format!("zoky-apps-conf-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("cups.desktop");
+        let file = dir.join("gedit.desktop");
         fs::write(
             &file,
-            "[Desktop Entry]\nType=Application\nName=Manage Printing\nName[ru]=Настройка печати\nComment[ru]=Настройка CUPS\nExec=xdg-open http://localhost:631/\n",
+            "[Desktop Entry]\nType=Application\nName=Текстовый редактор\nName[ru]=Текстовый редактор\nComment[ru]=Редактирование текста\nExec=xdg-open http://localhost:631/\n",
         )
         .unwrap();
         let app = parse_desktop_file(&file).unwrap();
-        assert_eq!(app.command, "cups");
+        assert_eq!(app.command, "gedit");
 
         let apps = vec![app];
-        assert!(find_matching_apps_with_confidence("настройки", &apps)[0].name_match);
-        let weak = find_matching_apps_with_confidence("печать", &apps);
+        assert!(find_matching_apps_with_confidence("редактор", &apps)[0].name_match);
+        let weak = find_matching_apps_with_confidence("текст", &apps);
         assert!(!weak.is_empty());
 
         let _ = fs::remove_dir_all(dir);

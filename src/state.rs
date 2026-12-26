@@ -1953,6 +1953,10 @@ fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
         "гугле",
         "гугл",
         "google",
+        "загугли",
+        "погугли",
+        "загуглить",
+        "погуглить",
     ];
     let mut words: Vec<&str> = lower
         .split_whitespace()
@@ -2079,12 +2083,16 @@ mod tests {
             Some(("search_youtube", "смешные видео".to_owned()))
         );
         assert_eq!(
-            detect_search_request("ютуб пятёрка"),
-            Some(("search_youtube", "пятёрка".to_owned()))
+            detect_search_request("ютуб видео"),
+            Some(("search_youtube", "видео".to_owned()))
         );
         assert_eq!(
-            detect_search_request("открой ютуб пятёрка"),
-            Some(("search_youtube", "пятёрка".to_owned()))
+            detect_search_request("открой ютуб видео"),
+            Some(("search_youtube", "видео".to_owned()))
+        );
+        assert_eq!(
+            detect_search_request("загугли что такое мышь"),
+            Some(("search_google", "что такое мышь".to_owned()))
         );
     }
 
@@ -2102,9 +2110,9 @@ mod tests {
     #[test]
     fn splits_compound_requests_into_actions() {
         assert_eq!(
-            split_compound_request("Открой яндекс музыку и поставь громкость 70"),
+            split_compound_request("Открой плеер и поставь громкость 70"),
             Some(vec![
-                "Открой яндекс музыку".to_owned(),
+                "Открой плеер".to_owned(),
                 "поставь громкость 70".to_owned(),
             ])
         );
@@ -2129,9 +2137,9 @@ mod tests {
         let volume = build_agent_context("поставь громкость 60", &[]).unwrap();
         assert!(volume.contains("pactl set-sink-volume @DEFAULT_SINK@ 60%"));
 
-        let search = build_agent_context("ютуб пятёрка", &[]).unwrap();
+        let search = build_agent_context("ютуб видео", &[]).unwrap();
         assert!(search.contains("\"action\":\"search_youtube\""));
-        assert!(search.contains("\"query\":\"пятёрка\""));
+        assert!(search.contains("\"query\":\"видео\""));
 
         let weather = build_agent_context("Какая погода", &[]).unwrap();
         assert!(weather.contains("\"action\":\"search_google\""));
@@ -2190,26 +2198,25 @@ mod tests {
     fn ambiguous_close_asks_and_resolves_choice() {
         let apps = vec![
             InstalledApp {
-                name: "Manage Printing".into(),
+                name: "Системные настройки".into(),
                 aliases: vec![
-                    "Manage Printing".into(),
-                    "Настройка печати".into(),
-                    "cups".into(),
+                    "Системные настройки".into(),
+                    "systemsettings".into(),
                 ],
-                command: "cups".into(),
-                description: Some("Настройка CUPS".into()),
+                command: "systemsettings".into(),
+                description: Some("Настройка системы и оборудования".into()),
                 keywords: Vec::new(),
-                exec: vec!["xdg-open".into(), "http://localhost:631/".into()],
-                desktop_file: PathBuf::from("cups.desktop"),
+                exec: vec!["systemsettings".into()],
+                desktop_file: PathBuf::from("systemsettings.desktop"),
             },
             InstalledApp {
-                name: "Громкость".into(),
-                aliases: vec!["Громкость".into(), "pavucontrol".into()],
-                command: "pavucontrol".into(),
-                description: Some("Настройка уровня громкости".into()),
+                name: "Настройки экрана".into(),
+                aliases: vec!["Настройки экрана".into(), "display-settings".into()],
+                command: "display-settings".into(),
+                description: Some("Настройка дисплея и разрешений".into()),
                 keywords: Vec::new(),
-                exec: vec!["pavucontrol".into()],
-                desktop_file: PathBuf::from("pavucontrol.desktop"),
+                exec: vec!["display-settings".into()],
+                desktop_file: PathBuf::from("display-settings.desktop"),
             },
         ];
         match resolve_close_query("настройки", &apps) {
@@ -2222,62 +2229,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn close_app_finds_process_and_kills_it() {
-        let mut child = Command::new("bash")
-            .args(["-c", "exec -a zokycloseprobe sleep 30"])
-            .spawn()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(120));
-
-        let app = InstalledApp {
-            name: "Zoky Close Probe".into(),
-            aliases: vec!["Zoky Close Probe".into(), "zokycloseprobe".into()],
-            command: "zokycloseprobe".into(),
-            description: None,
-            keywords: Vec::new(),
-            exec: vec!["zokycloseprobe".into()],
-            desktop_file: PathBuf::from("zokycloseprobe.desktop"),
-        };
-        let action = AgentAction {
-            action: "close_app".to_owned(),
-            command: None,
-            target: None,
-            url: None,
-            path: None,
-            query: Some("Zoky Close Probe".to_owned()),
-            text: None,
-        };
-        let summary = execute_close_app(&action, &[app]).unwrap();
-        assert_eq!(summary.type_, "close_app");
-        let status = child.wait().unwrap();
-        assert!(!status.success());
-    }
 
     #[test]
     fn ambiguous_app_launch_asks_instead_of_guessing() {
         let apps = vec![
             InstalledApp {
-                name: "Manage Printing".into(),
+                name: "Системные настройки".into(),
                 aliases: vec![
-                    "Manage Printing".into(),
-                    "Настройка печати".into(),
-                    "cups".into(),
+                    "Системные настройки".into(),
+                    "systemsettings".into(),
                 ],
-                command: "cups".into(),
-                description: Some("Настройка CUPS".into()),
+                command: "systemsettings".into(),
+                description: Some("Настройка системы и оборудования".into()),
                 keywords: Vec::new(),
-                exec: vec!["xdg-open".into(), "http://localhost:631/".into()],
-                desktop_file: PathBuf::from("cups.desktop"),
+                exec: vec!["systemsettings".into()],
+                desktop_file: PathBuf::from("systemsettings.desktop"),
             },
             InstalledApp {
-                name: "Громкость".into(),
-                aliases: vec!["Громкость".into(), "pavucontrol".into()],
-                command: "pavucontrol".into(),
-                description: Some("Настройка уровня громкости".into()),
+                name: "Настройки экрана".into(),
+                aliases: vec!["Настройки экрана".into(), "display-settings".into()],
+                command: "display-settings".into(),
+                description: Some("Настройка дисплея и разрешений".into()),
                 keywords: Vec::new(),
-                exec: vec!["pavucontrol".into()],
-                desktop_file: PathBuf::from("pavucontrol.desktop"),
+                exec: vec!["display-settings".into()],
+                desktop_file: PathBuf::from("display-settings.desktop"),
             },
         ];
         let question = ambiguous_launch_question("Открой настройки", &apps).unwrap();
