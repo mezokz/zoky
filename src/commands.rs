@@ -39,6 +39,17 @@ pub async fn restart_llm(state: State<'_, Arc<AppState>>) -> Result<(), String> 
 }
 
 #[tauri::command]
+pub async fn install_default_model(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.inner().start_default_model_install()
+}
+
+#[tauri::command]
+pub async fn cancel_model_install(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.inner().cancel_default_model_install();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn default_models_dir() -> Result<String, String> {
     zoky_app::config::ensure_models_dir()
         .map(|path| path.to_string_lossy().to_string())

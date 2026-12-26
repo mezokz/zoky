@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use zoky_app::apps::{
     InstalledApp, extract_launch_query, find_exact_app, find_matching_apps_with_confidence,
     launch_installed_app, list_installed_apps,
@@ -36,17 +37,23 @@ pub struct AppState {
     server: Mutex<Option<LlamaServer>>,
     lifecycle: AsyncMutex<()>,
     pending_clarification: Mutex<Option<PendingClarification>>,
+    install_running: AtomicBool,
+    install_cancel: AtomicBool,
+    install_cancel_notify: Notify,
 }
 
 impl AppState {
     pub fn new() -> Self {
-        let (settings, settings_error) = match Settings::load() {
+        let (mut settings, settings_error) = match Settings::load() {
             Ok(settings) => (settings, None),
             Err(error) => {
                 tracing::error!(error = %error, "failed to load settings");
                 (Settings::default(), Some(error.to_string()))
             }
         };
+        if let Err(error) = zoky_app::config::migrate_legacy_model_paths(&mut settings) {
+            tracing::warn!(error = %error, "failed to migrate legacy model path");
+        }
         let status = initial_status(&settings);
 
         Self {
@@ -56,6 +63,23 @@ impl AppState {
             server: Mutex::new(None),
             lifecycle: AsyncMutex::new(()),
             pending_clarification: Mutex::new(None),
+            install_running: AtomicBool::new(false),
+            install_cancel: AtomicBool::new(false),
+            install_cancel_notify: Notify::new(),
+        }
+    }
+
+    /// Запускает модель при старте только если файл модели действительно есть.
+    pub fn spawn_startup(self: &Arc<Self>) {
+        let should_start = matches!(
+            &*self
+                .status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            LlmStatus::Starting
+        );
+        if should_start {
+            self.spawn_restart();
         }
     }
 
@@ -77,7 +101,13 @@ impl AppState {
 
         let model_path = settings.local.model_path.trim();
         if model_path.is_empty() {
-            self.set_status(LlmStatus::NotConfigured);
+            self.set_status(LlmStatus::NotConfigured { detail: None });
+            return;
+        }
+        if !Path::new(model_path).is_file() {
+            self.set_status(LlmStatus::ModelMissing {
+                path: model_path.to_owned(),
+            });
             return;
         }
 
@@ -115,6 +145,9 @@ impl AppState {
     }
 
     pub fn restart_llm(self: &Arc<Self>) {
+        if self.install_running.load(Ordering::SeqCst) {
+            return;
+        }
         let settings = self
             .settings
             .read()
@@ -122,6 +155,92 @@ impl AppState {
             .clone();
         self.set_status(initial_status(&settings));
         self.spawn_restart();
+    }
+
+    /// Запускает фоновую установку стандартной модели в `~/zoky/models`.
+    pub fn start_default_model_install(self: &Arc<Self>) -> Result<(), String> {
+        if self.install_running.swap(true, Ordering::SeqCst) {
+            return Err("Установка модели уже идёт".to_owned());
+        }
+        self.install_cancel.store(false, Ordering::SeqCst);
+        self.set_status(LlmStatus::Installing {
+            downloaded: 0,
+            total: None,
+        });
+
+        let state = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let progress_state = Arc::clone(&state);
+            let progress = move |downloaded: u64, total: Option<u64>| {
+                if !progress_state.install_cancel.load(Ordering::SeqCst) {
+                    progress_state.set_status(LlmStatus::Installing { downloaded, total });
+                }
+            };
+
+            let result = zoky_app::config::provision_default_model(
+                &state.install_cancel,
+                &state.install_cancel_notify,
+                progress,
+            )
+            .await;
+            state.install_running.store(false, Ordering::SeqCst);
+
+            if state.install_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+
+            match result {
+                Ok(path) => {
+                    let path = path
+                        .canonicalize()
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let save_result = {
+                        let mut settings = state
+                            .settings
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        settings.local.model_path = path;
+                        settings.save()
+                    };
+                    match save_result {
+                        Ok(()) => {
+                            *state
+                                .settings_error
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = None;
+                            state.restart_local_server().await;
+                        }
+                        Err(error) => {
+                            state.set_status(LlmStatus::Error(format!(
+                                "Не удалось сохранить путь к модели: {error}"
+                            )));
+                        }
+                    }
+                }
+                Err(error) if error == zoky_app::config::MODEL_INSTALL_CANCELLED => {}
+                Err(error) => {
+                    state.set_status(LlmStatus::NotConfigured {
+                        detail: Some(format!("Не удалось установить модель: {error}")),
+                    });
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Отменяет текущую загрузку стандартной модели.
+    pub fn cancel_default_model_install(&self) {
+        if !self.install_running.load(Ordering::SeqCst) {
+            return;
+        }
+        self.install_cancel.store(true, Ordering::SeqCst);
+        self.install_cancel_notify.notify_one();
+        self.set_status(LlmStatus::NotConfigured {
+            detail: Some("Установка модели отменена".to_owned()),
+        });
     }
 
     pub async fn send_message(&self, text: &str) -> Result<TurnResult, String> {
@@ -388,10 +507,14 @@ impl AppState {
                 }
                 Ok(base_url)
             }
+            LlmStatus::Installing { .. } => Err("Модель ещё устанавливается".to_owned()),
             LlmStatus::Starting => Err("Модель ещё запускается".to_owned()),
-            LlmStatus::NotConfigured => {
-                Err("Модель не настроена. Выберите файл модели.".to_owned())
+            LlmStatus::NotConfigured { .. } => {
+                Err("Модель не настроена. Установите её или выберите файл в настройках.".to_owned())
             }
+            LlmStatus::ModelMissing { path } => Err(format!(
+                "Файл модели не найден: {path}. Установите модель или выберите файл в настройках."
+            )),
             LlmStatus::Error(message) => Err(message),
         }
     }
@@ -1990,8 +2113,13 @@ fn urlencode(value: &str) -> String {
 }
 
 fn initial_status(settings: &Settings) -> LlmStatus {
-    if settings.local.model_path.trim().is_empty() {
-        LlmStatus::NotConfigured
+    let model_path = settings.local.model_path.trim();
+    if model_path.is_empty() {
+        LlmStatus::NotConfigured { detail: None }
+    } else if !Path::new(model_path).is_file() {
+        LlmStatus::ModelMissing {
+            path: model_path.to_owned(),
+        }
     } else {
         LlmStatus::Starting
     }
@@ -1999,7 +2127,16 @@ fn initial_status(settings: &Settings) -> LlmStatus {
 
 #[derive(Debug, Clone)]
 enum LlmStatus {
-    NotConfigured,
+    NotConfigured {
+        detail: Option<String>,
+    },
+    ModelMissing {
+        path: String,
+    },
+    Installing {
+        downloaded: u64,
+        total: Option<u64>,
+    },
     Starting,
     Ready {
         base_url: String,
@@ -2008,15 +2145,57 @@ enum LlmStatus {
     Error(String),
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} ГБ", value / GB)
+    } else if value >= MB {
+        format!("{:.0} МБ", value / MB)
+    } else if value >= KB {
+        format!("{:.0} КБ", value / KB)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
 impl LlmStatus {
     fn view(&self) -> LlmStatusView {
         match self {
-            Self::NotConfigured => LlmStatusView {
+            Self::NotConfigured { detail } => LlmStatusView {
                 kind: "not_configured".to_owned(),
-                message: "Модель не настроена".to_owned(),
-                detail: None,
+                message: "Модель не установлена".to_owned(),
+                detail: detail.clone(),
                 tokens_per_second: None,
             },
+            Self::ModelMissing { path } => LlmStatusView {
+                kind: "model_missing".to_owned(),
+                message: "Файл модели не найден".to_owned(),
+                detail: Some(path.clone()),
+                tokens_per_second: None,
+            },
+            Self::Installing { downloaded, total } => {
+                let detail = match total {
+                    Some(total) if *total > 0 => format!(
+                        "{} из {} ({}%)",
+                        format_bytes(*downloaded),
+                        format_bytes(*total),
+                        (*downloaded as f64 / *total as f64 * 100.0)
+                            .min(100.0)
+                            .round() as u64
+                    ),
+                    _ if *downloaded == 0 => "Подготовка загрузки…".to_owned(),
+                    _ => format!("Скачано {}", format_bytes(*downloaded)),
+                };
+                LlmStatusView {
+                    kind: "installing".to_owned(),
+                    message: "Установка модели".to_owned(),
+                    detail: Some(detail),
+                    tokens_per_second: None,
+                }
+            }
             Self::Starting => LlmStatusView {
                 kind: "starting".to_owned(),
                 message: "Запуск модели".to_owned(),
@@ -2058,6 +2237,24 @@ pub struct SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_model_file_is_not_starting() {
+        let mut settings = Settings::default();
+        settings.local.model_path = "/definitely/missing/zoky-model.gguf".to_owned();
+        assert!(matches!(
+            initial_status(&settings),
+            LlmStatus::ModelMissing { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_model_path_is_not_configured() {
+        assert!(matches!(
+            initial_status(&Settings::default()),
+            LlmStatus::NotConfigured { .. }
+        ));
+    }
 
     #[test]
     fn encodes_cyrillic_query_as_utf8() {
@@ -2199,10 +2396,7 @@ mod tests {
         let apps = vec![
             InstalledApp {
                 name: "Системные настройки".into(),
-                aliases: vec![
-                    "Системные настройки".into(),
-                    "systemsettings".into(),
-                ],
+                aliases: vec!["Системные настройки".into(), "systemsettings".into()],
                 command: "systemsettings".into(),
                 description: Some("Настройка системы и оборудования".into()),
                 keywords: Vec::new(),
@@ -2229,16 +2423,12 @@ mod tests {
         }
     }
 
-
     #[test]
     fn ambiguous_app_launch_asks_instead_of_guessing() {
         let apps = vec![
             InstalledApp {
                 name: "Системные настройки".into(),
-                aliases: vec![
-                    "Системные настройки".into(),
-                    "systemsettings".into(),
-                ],
+                aliases: vec!["Системные настройки".into(), "systemsettings".into()],
                 command: "systemsettings".into(),
                 description: Some("Настройка системы и оборудования".into()),
                 keywords: Vec::new(),

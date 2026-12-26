@@ -544,6 +544,13 @@ input:focus-visible {
   margin-top: 4px;
 }
 
+.setup__detail {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .setup__error {
   margin: 0;
   padding: 10px 12px;
@@ -553,6 +560,16 @@ input:focus-visible {
   color: var(--color-text);
   font-size: 12px;
   white-space: pre-wrap;
+}
+
+.setup__state {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.setup__state[data-ok="false"] {
+  color: var(--color-text);
 }
 
 .setup__hint {
@@ -574,7 +591,14 @@ input:focus-visible {
 .loading {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 16px;
+}
+
+.loading__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .loading p,

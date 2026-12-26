@@ -83,56 +83,36 @@
         <main class="chat" id="chat" aria-live="polite">
           <section class="setup" id="setup" hidden aria-labelledby="setup-title">
             <p class="setup__kicker">Локальная модель</p>
-            <h2 id="setup-title">Начнём с модели</h2>
-            <p class="setup__lead">Для разговора нужны llama-server и .gguf.</p>
-
-            <ol class="steps">
-              <li class="steps__item">
-                <span class="steps__number" aria-hidden="true">1</span>
-                <div class="steps__body">
-                  <h3>llama.cpp</h3>
-                  <p>
-                    Установите llama.cpp, чтобы <code>llama-server</code> был в
-                    <code>PATH</code>.
-                  </p>
-                  <p class="steps__hint">Для GPU подойдёт сборка с Vulkan или CUDA.</p>
-                  <p class="steps__state" id="llama-server-state">Проверяю…</p>
-                  <button class="button button--quiet" id="check-llama" type="button">
-                    Проверить снова
-                  </button>
-                </div>
-              </li>
-              <li class="steps__item">
-                <span class="steps__number" aria-hidden="true">2</span>
-                <div class="steps__body">
-                  <h3>Модель .gguf</h3>
-                  <p>Скачайте модель в формате .gguf и выберите её файл.</p>
-                  <div class="setup__actions">
-                    <button class="button button--primary" id="setup-pick" type="button">
-                      Выбрать файл модели
-                    </button>
-                    <button class="button button--quiet" id="setup-settings" type="button">
-                      Настройки
-                    </button>
-                  </div>
-                </div>
-              </li>
-            </ol>
-
+            <h2 id="setup-title">Модель не установлена</h2>
+            <p class="setup__lead" id="setup-lead">
+              Установите стандартную модель или отмените и выберите свой файл
+              в настройках.
+            </p>
+            <p class="setup__detail" id="setup-detail" hidden></p>
+            <div class="setup__actions">
+              <button class="button button--primary" id="setup-install" type="button">
+                Установить модель
+              </button>
+              <button class="button button--quiet" id="setup-cancel" type="button">
+                Отменить
+              </button>
+            </div>
             <p class="setup__error" id="setup-error" hidden role="alert"></p>
             <p class="setup__hint">
-              Модели .gguf: <code>huggingface.co/models?library=gguf</code>
+              Стандартная модель скачается в <code>~/zoky/models</code>.
+              Другой файл можно выбрать в «Настройках».
             </p>
-            <p class="setup__hint">
-              Слои GPU и контекст можно изменить в «Настройках».
-            </p>
+            <p class="setup__state" id="llama-server-state">Проверяю llama-server…</p>
           </section>
 
           <section class="loading" id="loading" hidden>
-            <div>
-              <h2>Запускаю модель</h2>
-              <p>Это может занять немного времени.</p>
+            <div class="loading__body">
+              <h2 id="loading-title">Запускаю модель</h2>
+              <p id="loading-detail">Это может занять немного времени.</p>
             </div>
+            <button class="button button--quiet" id="install-cancel" type="button" hidden>
+              Отменить установку
+            </button>
           </section>
 
           <section class="error-state" id="error-state" hidden>
@@ -260,6 +240,7 @@
             </label>
           </div>
           <p class="hint">Слои GPU: 0 — только CPU, 99 — все слои на GPU.</p>
+          <p class="hint">Папка моделей по умолчанию: <code>~/zoky/models</code>.</p>
           <p class="hint">
             Модели .gguf: <code>huggingface.co/models?library=gguf</code>
           </p>

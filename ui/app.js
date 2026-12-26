@@ -12,9 +12,14 @@ const setupError = document.getElementById("setup-error");
 const empty = document.getElementById("empty");
 
 const llamaServerState = document.getElementById("llama-server-state");
-const checkLlamaButton = document.getElementById("check-llama");
-const setupPickButton = document.getElementById("setup-pick");
-const setupSettingsButton = document.getElementById("setup-settings");
+const setupTitle = document.getElementById("setup-title");
+const setupLead = document.getElementById("setup-lead");
+const setupDetail = document.getElementById("setup-detail");
+const setupInstallButton = document.getElementById("setup-install");
+const setupCancelButton = document.getElementById("setup-cancel");
+const loadingTitle = document.getElementById("loading-title");
+const loadingDetail = document.getElementById("loading-detail");
+const installCancelButton = document.getElementById("install-cancel");
 const retryButton = document.getElementById("retry-llm");
 const errorSettingsButton = document.getElementById("error-settings");
 
@@ -45,8 +50,9 @@ const typingTemplate = document.getElementById("typing-template");
 const actionsTemplate = document.getElementById("actions-template");
 
 let statusKind = "not_configured";
-let statusMessage = "Модель не настроена";
+let statusMessage = "Модель не установлена";
 let statusDetail = "";
+let setupDismissed = false;
 let busy = false;
 let statusPollTimer = null;
 let typingIndicator = null;
@@ -58,17 +64,40 @@ function hasMessages() {
 
 function updateChatState() {
   const messages = hasMessages();
+  const needsModel = statusKind === "not_configured" || statusKind === "model_missing";
+  const modelBusy = statusKind === "starting" || statusKind === "installing";
+  const showSetup = needsModel && !messages && !setupDismissed;
+  const showDismissed = needsModel && !messages && setupDismissed;
   const centered = !messages && statusKind !== "ready";
 
   chat.classList.toggle("chat--centered", centered);
-  setup.hidden = !(statusKind === "not_configured" && !messages);
-  loading.hidden = !(statusKind === "starting" && !messages);
+  setup.hidden = !showSetup;
+  loading.hidden = !(modelBusy && !messages);
   errorState.hidden = !(statusKind === "error" && !messages);
-  empty.hidden = !(statusKind === "ready" && !messages);
-  modelError.hidden = !(statusKind === "error" && messages);
+  empty.hidden = !((statusKind === "ready" || showDismissed) && !messages);
+  modelError.hidden = !((statusKind === "error" || needsModel) && messages);
   modelErrorText.textContent = statusDetail
     ? `${statusMessage}: ${statusDetail}`
     : statusMessage;
+
+  if (statusKind === "installing") {
+    loadingTitle.textContent = "Установка модели";
+    loadingDetail.textContent = statusDetail || "Скачиваю модель…";
+  } else if (statusKind === "starting") {
+    loadingTitle.textContent = "Запускаю модель";
+    loadingDetail.textContent = "Это может занять немного времени.";
+  }
+  installCancelButton.hidden = statusKind !== "installing";
+
+  if (showDismissed) {
+    empty.querySelector(".empty__title").textContent = "Модель не настроена";
+    empty.querySelector(".empty__hint").textContent =
+      "Откройте настройки, чтобы выбрать файл модели.";
+  } else if (statusKind === "ready") {
+    empty.querySelector(".empty__title").textContent = "О чём поговорим?";
+    empty.querySelector(".empty__hint").textContent =
+      "Голосовой помощник на локальной модели";
+  }
 }
 
 function updateSendButton() {
@@ -97,6 +126,24 @@ function applyStatus(status) {
     statusRate.textContent = "";
   }
   errorDetail.textContent = statusDetail;
+
+  if (statusKind === "model_missing") {
+    setupTitle.textContent = "Файл модели не найден";
+    setupLead.textContent =
+      "Установите стандартную модель или отмените и выберите другой файл в настройках.";
+    setupDetail.textContent = statusDetail;
+    setupDetail.hidden = !statusDetail;
+  } else if (statusKind === "not_configured") {
+    setupTitle.textContent = "Модель не установлена";
+    setupLead.textContent =
+      "Установите стандартную модель или отмените и выберите свой файл в настройках.";
+    setupDetail.textContent = statusDetail;
+    setupDetail.hidden = !statusDetail;
+  }
+  if (statusKind === "ready") {
+    setupDismissed = false;
+  }
+
   updateSendButton();
   updateChatState();
   if (
@@ -113,17 +160,18 @@ function scheduleStatusPoll() {
   if (statusPollTimer !== null) {
     return;
   }
+  const delay = statusKind === "installing" ? 500 : 1000;
   statusPollTimer = window.setTimeout(async () => {
     statusPollTimer = null;
     await refreshStatus();
-  }, 1000);
+  }, delay);
 }
 
 async function refreshStatus() {
   try {
     const status = await invoke("llm_status");
     applyStatus(status);
-    if (status.kind === "starting") {
+    if (status.kind === "starting" || status.kind === "installing") {
       scheduleStatusPoll();
     }
   } catch (error) {
@@ -489,6 +537,7 @@ async function saveSettings(event) {
   try {
     const view = await invoke("save_settings", { settings });
     fillSettings(view);
+    setupDismissed = false;
     await refreshStatus();
     closeSettings();
   } catch (error) {
@@ -534,24 +583,35 @@ function showSetupError(message) {
   setupError.textContent = message ?? "";
 }
 
-async function chooseModelFromSetup() {
+async function installDefaultModel() {
   showSetupError("");
-  setupPickButton.disabled = true;
+  setupInstallButton.disabled = true;
+  setupDismissed = false;
 
   try {
-    const path = await pickModelFile();
-    if (!path) {
-      return;
-    }
-    const view = await invoke("get_settings");
-    view.settings.local.model_path = path;
-    const saved = await invoke("save_settings", { settings: view.settings });
-    fillSettings(saved);
+    await invoke("install_default_model");
     await refreshStatus();
   } catch (error) {
     showSetupError(String(error));
   } finally {
-    setupPickButton.disabled = false;
+    setupInstallButton.disabled = false;
+  }
+}
+
+function dismissSetup() {
+  setupDismissed = true;
+  updateChatState();
+}
+
+async function cancelModelInstall() {
+  installCancelButton.disabled = true;
+  try {
+    await invoke("cancel_model_install");
+    await refreshStatus();
+  } catch (error) {
+    showSetupError(String(error));
+  } finally {
+    installCancelButton.disabled = false;
   }
 }
 
@@ -567,20 +627,17 @@ async function browseModel() {
 }
 
 async function checkLlamaServer() {
-  checkLlamaButton.disabled = true;
-  llamaServerState.textContent = "Проверяю…";
+  llamaServerState.textContent = "Проверяю llama-server…";
 
   try {
     const available = await invoke("check_llama_server");
     llamaServerState.textContent = available
       ? "llama-server найден"
-      : "llama-server не найден";
+      : "llama-server не найден — установите llama.cpp и добавьте его в PATH";
     llamaServerState.dataset.ok = String(available);
   } catch (error) {
     llamaServerState.textContent = `Не удалось проверить llama-server: ${String(error)}`;
     llamaServerState.dataset.ok = "false";
-  } finally {
-    checkLlamaButton.disabled = false;
   }
 }
 
@@ -648,14 +705,12 @@ async function init() {
   });
   messageInput.addEventListener("input", updateSendButton);
 
-  setupPickButton.addEventListener("click", () => {
-    void chooseModelFromSetup();
+  setupInstallButton.addEventListener("click", () => {
+    void installDefaultModel();
   });
-  setupSettingsButton.addEventListener("click", () => {
-    void openSettings();
-  });
-  checkLlamaButton.addEventListener("click", () => {
-    void checkLlamaServer();
+  setupCancelButton.addEventListener("click", dismissSetup);
+  installCancelButton.addEventListener("click", () => {
+    void cancelModelInstall();
   });
   retryButton.addEventListener("click", () => {
     void retryLlm();
