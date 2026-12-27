@@ -14,6 +14,9 @@ pub const MODEL_INSTALL_CANCELLED: &str = "Установка модели от�
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Команда или название файлового менеджера; пусто — системный.
+    /// Стоит перед `local`, чтобы TOML записал поле выше таблицы.
+    pub file_manager: String,
     pub local: LocalSettings,
 }
 

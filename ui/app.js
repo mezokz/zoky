@@ -42,6 +42,7 @@ const modelPathInput = document.getElementById("model-path");
 const modelBrowseButton = document.getElementById("model-browse");
 const gpuLayersInput = document.getElementById("gpu-layers");
 const contextSizeInput = document.getElementById("context-size");
+const fileManagerInput = document.getElementById("file-manager");
 
 const statusElement = document.getElementById("status");
 const statusText = document.getElementById("status-text");
@@ -301,6 +302,7 @@ function fillSettings(view) {
   modelPathInput.value = settings.local.model_path;
   gpuLayersInput.value = settings.local.gpu_layers;
   contextSizeInput.value = settings.local.context_size;
+  fileManagerInput.value = settings.file_manager || "";
   renderSettingsError(view.settings_error);
 }
 
@@ -527,6 +529,7 @@ async function saveSettings(event) {
   formStatus.textContent = "Сохранение…";
 
   const settings = {
+    file_manager: fileManagerInput.value.trim(),
     local: {
       model_path: modelPathInput.value.trim(),
       gpu_layers: toInteger(gpuLayersInput.value),

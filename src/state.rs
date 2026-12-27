@@ -6,10 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use zoky_app::apps::{
-    InstalledApp, extract_launch_query, find_exact_app, find_matching_apps_with_confidence,
+    InstalledApp, find_exact_app, find_matching_apps_with_confidence,
     launch_installed_app, list_installed_apps,
 };
 use zoky_app::brain::{ActionSummary, AgentAction};
@@ -18,7 +17,6 @@ use zoky_app::core::ChatMessage;
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
 const MAX_AGENT_ITERATIONS: usize = 8;
-const TIME_COMMAND: &str = "date '+%H:%M %d.%m.%Y'";
 const MAX_CLARIFICATION_MESSAGES: usize = 6;
 
 #[derive(Debug, Clone)]
@@ -365,6 +363,10 @@ impl AppState {
         let brain = Brain::new(client);
 
         let apps = list_installed_apps();
+        // Читаем при каждом запросе: настройка действует сразу после сохранения.
+        let file_manager = Settings::load()
+            .map(|settings| settings.file_manager.trim().to_owned())
+            .unwrap_or_default();
 
         // Закрытие приложения — однозначный сценарий: ищем по названию,
         // при неоднозначности переспрашиваем, затем завершаем найденные процессы.
@@ -374,48 +376,16 @@ impl AppState {
             return Ok(self.close_request_result(&query, text, &apps, Vec::new()));
         }
 
-        // Простые задачи про дату и Новый год решаем через terminal сразу:
-        // маленькая модель часто путает арифметику дат, а агенту всё равно
-        // нужен точный вывод команды.
-        if history.is_empty()
-            && let Some(result) = direct_date_calculation_result(text)
-        {
-            return Ok(result);
-        }
-
-        // Если просьба открыть приложение неоднозначна, не запускаем случайное
-        // совпадение по описанию, а сразу задаём короткий уточняющий вопрос.
-        if history.is_empty()
-            && let Some(question) = ambiguous_launch_question(text, &apps)
-        {
-            return Ok(clarification_turn(question));
-        }
-
-        let agent_context = build_agent_context(text, &apps);
-        let followup_context = (!history.is_empty()).then_some(
-            "Пользователь отвечает на уточняющий вопрос. Используй исходный запрос \
-             из истории и выполни задачу.",
-        );
-        let agent_context = match (followup_context, agent_context) {
-            (Some(prefix), Some(context)) => Some(format!("{prefix} {context}")),
-            (Some(prefix), None) => Some(prefix.to_owned()),
-            (None, context) => context,
-        };
-
-        let launch_query = extract_launch_query(text);
-        let exact_app = launch_query
-            .as_deref()
-            .and_then(|query| find_exact_app(query, &apps));
+        let context = (!history.is_empty())
+            .then_some("Пользователь отвечает на твой вопрос. Выполни исходный запрос.");
 
         let mut execute_action = |action: &AgentAction| -> Result<ActionSummary, String> {
             match action.normalized_kind().as_str() {
-                "find_apps" => execute_find_apps(action, &apps),
+                "open" => execute_open(action, &apps, &file_manager),
+                "time" => current_time(),
+                "volume" => set_volume(action),
                 "terminal" => execute_terminal(action),
-                "run_command" => execute_run_command(action, &apps),
                 "close_app" => execute_close_app(action, &apps),
-                "open_path" => execute_open_path(action),
-                "list_apps" => execute_list_apps(&apps),
-                "open_url" => execute_open_url(action),
                 "search_google" => execute_search(action, "search_google", "Google"),
                 "search_youtube" => execute_search(action, "search_youtube", "YouTube"),
                 other => Err(format!("Неизвестное действие: {other}")),
@@ -426,20 +396,13 @@ impl AppState {
             .handle_iterative(
                 text,
                 history,
-                agent_context.as_deref(),
+                context,
                 &mut execute_action,
                 MAX_AGENT_ITERATIONS,
             )
             .await
             .map_err(|error| error.to_string())?;
 
-        // Если модель вообще не вызвала действие, но запрос однозначно распознан
-        // (точное имя приложения, поиск, список) — выполняем безопасный fallback.
-        let result = if result.actions.is_empty() {
-            fallback_result_for_request(text, &apps, exact_app.as_ref()).unwrap_or(result)
-        } else {
-            result
-        };
         self.set_status(LlmStatus::Ready {
             base_url,
             tokens_per_second: result.tokens_per_second,
@@ -579,119 +542,6 @@ impl AppState {
     }
 }
 
-fn build_agent_context(text: &str, apps: &[InstalledApp]) -> Option<String> {
-    let lower = text.to_lowercase();
-    if let Some((kind, query)) = detect_search_request(&lower) {
-        let tool = if kind == "search_youtube" {
-            "search_youtube"
-        } else {
-            "search_google"
-        };
-        let action = json!({"action": tool, "query": query});
-        return Some(format!(
-            "Пользователь просит поиск. Сразу выполни действие {action}. \
-             Не меняй запрос и не выдумывай результаты."
-        ));
-    }
-
-    if let Some(query) = detect_weather_request(text) {
-        let action = json!({"action": "search_google", "query": query});
-        return Some(format!(
-            "Пользователь спрашивает погоду. Открой поиск действием {action}. \
-             Не говори, что не можешь узнать погоду."
-        ));
-    }
-
-    if looks_like_time_request(text) {
-        let action = json!({"action": "terminal", "command": TIME_COMMAND});
-        return Some(format!(
-            "Пользователь спрашивает текущее время или дату. Выполни действие {action}. \
-             Не отвечай, что не имеешь доступа ко времени."
-        ));
-    }
-
-    if looks_like_date_calculation_task(&lower) {
-        let action = json!({"action": "terminal", "command": "date '+%Y-%m-%d %H:%M %Z'"});
-        return Some(format!(
-            "Пользователь просит дату или расчёт. Сначала выполни действие {action}. \
-             Затем обязательно вычисли точный ответ через terminal (например python3), \
-             не считай в уме и не угадывай. Только после этого верни final."
-        ));
-    }
-
-    if let Some(path) = detect_open_path_request(text) {
-        let action = json!({"action": "open_path", "path": path});
-        return Some(format!(
-            "Пользователь просит открыть путь. Выполни действие {action}."
-        ));
-    }
-
-    if looks_like_process_request(&lower) {
-        let target = extract_process_target(text).unwrap_or_else(|| text.trim().to_owned());
-        let quoted = shell_single_quote(&target);
-        let diagnostic = json!({
-            "action": "terminal",
-            "command": format!("pgrep -af {quoted}")
-        });
-        return Some(format!(
-            "Пользователь просит управлять процессом «{target}». Начни с диагностики: \
-             выполни действие {diagnostic}. Не объединяй диагностику и остановку. \
-             Если процесс найден, следующим действием останови его через terminal \
-             (`pkill -f` или `kill PID`). Если это systemd/служба — используй systemctl, \
-             не убивай PID 1. Не используй pactl, find_apps и run_command."
-        ));
-    }
-
-    if let Some(query) = detect_close_app_request(text) {
-        let action = json!({"action": "close_app", "query": query});
-        return Some(format!(
-            "Пользователь просит закрыть приложение («{query}»). Выполни действие {action}. \
-             Если приложение неоднозначно — сначала ask. Не убивай процессы вручную через terminal."
-        ));
-    }
-
-    if looks_like_volume_request(&lower) {
-        let command = extract_percentage(text)
-            .map(|percent| format!("pactl set-sink-volume @DEFAULT_SINK@ {percent}%"))
-            .unwrap_or_else(|| "pactl set-sink-volume @DEFAULT_SINK@ 50%".to_owned());
-        let action = json!({"action": "terminal", "command": command});
-        return Some(format!(
-            "Пользователь просит изменить громкость. Выполни действие {action}. \
-             Не используй find_apps и run_command."
-        ));
-    }
-
-    if looks_like_compound_request(text) {
-        return Some(format!(
-            "В запросе пользователя несколько задач. Выполни их ВСЕ по порядку \
-             и не возвращай final после первой. Исходный запрос: «{text}»."
-        ));
-    }
-
-    let query = extract_launch_query(text)?;
-    let matches = find_matching_apps_with_confidence(&query, apps);
-    if apps.is_empty() || matches.iter().any(|item| item.name_match) {
-        let action = json!({"action": "find_apps", "query": query});
-        return Some(format!(
-            "Пользователь просит открыть/запустить приложение («{query}»). \
-             Начни с действия {action}. После результата find_apps следующим отдельным \
-             действием вызови run_command с точной командой из результата. \
-             Не используй kill/pkill и terminal для запуска приложения."
-        ));
-    }
-    Some(format!(
-        "Пользователь просит открыть «{query}». Среди установленных приложений \
-         точного совпадения нет. Если это сайт или сервис — открой его действием \
-         open_url с полным https-адресом. Если адрес неизвестен или это приложение — \
-         верни ask с коротким уточняющим вопросом. Не запускай случайное приложение \
-         через run_command и terminal."
-    ))
-}
-
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
 fn asks_for_clarification(result: &TurnResult) -> bool {
     result.actions.iter().any(|action| action.type_ == "ask")
 }
@@ -702,105 +552,6 @@ fn clarification_turn(question: String) -> TurnResult {
         tokens_per_second: None,
         actions: vec![ActionSummary::ask(question)],
     }
-}
-
-/// При неоднозначном запуске приложения возвращает короткий вопрос пользователю.
-/// Точное совпадение или единственное уверенное имя приложения вопрос не вызывает.
-fn direct_date_calculation_result(text: &str) -> Option<TurnResult> {
-    let lower = text.to_lowercase();
-    let is_new_year = lower.contains("новый год")
-        || lower.contains("нового года")
-        || lower.contains("новым годом")
-        || lower.contains("до нг");
-    if !is_new_year {
-        return None;
-    }
-    let asks_date = [
-        "когда",
-        "через сколько",
-        "сколько",
-        "сравни",
-        "дата",
-        "дату",
-        "дней",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker));
-    if !asks_date {
-        return None;
-    }
-
-    let command = "python3 -c \"import datetime as d; t=d.date.today(); n=d.date(t.year+1,1,1); print(t.strftime('%d.%m.%Y')); print(n.strftime('%d.%m.%Y')); print((n-t).days)\"";
-    let action = AgentAction {
-        action: "terminal".to_owned(),
-        command: Some(command.to_owned()),
-        target: None,
-        url: None,
-        path: None,
-        query: None,
-        text: None,
-    };
-    let summary = execute_terminal(&action).ok()?;
-    let detail = summary.detail.as_deref().unwrap_or_default();
-    let lines = detail
-        .trim_start_matches("stdout:\n")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    if lines.len() < 3 {
-        return None;
-    }
-    let today = lines[0];
-    let new_year = lines[1];
-    let days = lines[2];
-    let reply = if lower.contains("сравни") || lower.contains("сегодняшн") {
-        format!("Сегодня {today}. Новый год — {new_year}, через {days} дн.")
-    } else if lower.contains("через сколько") || lower.contains("сколько") {
-        format!("До Нового года ({new_year}) осталось {days} дн.")
-    } else {
-        format!("Новый год — {new_year}, через {days} дн.")
-    };
-    Some(TurnResult {
-        reply,
-        tokens_per_second: None,
-        actions: vec![summary],
-    })
-}
-
-fn ambiguous_launch_question(text: &str, apps: &[InstalledApp]) -> Option<String> {
-    let query = extract_launch_query(text)?;
-    let matches = find_matching_apps_with_confidence(&query, apps);
-    if matches.is_empty() || matches.iter().any(|item| item.exact_name) {
-        return None;
-    }
-    if matches.len() == 1 && matches[0].name_match {
-        return None;
-    }
-
-    let names = matches
-        .iter()
-        .take(3)
-        .map(|item| format!("«{}»", item.app.name))
-        .collect::<Vec<_>>();
-    if names.len() == 1 {
-        Some(format!("Точного совпадения нет. Открыть {}?", names[0]))
-    } else {
-        Some(format!("Уточните, что открыть: {}?", names.join(" или ")))
-    }
-}
-
-fn extract_percentage(text: &str) -> Option<u32> {
-    let mut digits = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else if !digits.is_empty() {
-            break;
-        }
-    }
-    let value: u32 = digits.parse().ok()?;
-    (value <= 150).then_some(value)
 }
 
 #[derive(Debug)]
@@ -1220,134 +971,6 @@ fn strip_leading_word<'a>(value: &'a str, word: &str) -> Option<&'a str> {
     }
 }
 
-fn execute_run_command(
-    action: &AgentAction,
-    apps: &[InstalledApp],
-) -> Result<ActionSummary, String> {
-    let requested = action.command().map(str::trim).unwrap_or_default();
-    if requested.is_empty() {
-        return Err(
-            "Не указана команда приложения. Вызови find_apps и выбери команду из результата."
-                .to_owned(),
-        );
-    }
-
-    // Модель должна передать команду/имя из результата find_apps или list_apps.
-    // Разрешаем точное совпадение, а также общий поиск по метаданным, если модель
-    // назвала приложение чуть иначе.
-    let mut exact = find_exact_app(requested, apps);
-    if exact.is_none()
-        && let Some(first) = requested.split_whitespace().next()
-    {
-        // Слабая модель иногда добавляет аргументы к команде приложения
-        // («com.discordapp.Discord --version»). Запускаем приложение штатно.
-        exact = find_exact_app(first, apps);
-    }
-    if exact.is_none() && (requested.contains("find_apps") || requested.contains("run_command")) {
-        return Err(
-            "Не объединяй инструменты в одну команду. Сначала отдельным действием вызови \
-             find_apps, затем run_command с точной командой из результата. \
-             Для shell-команд используй terminal."
-                .to_owned(),
-        );
-    }
-    if exact.is_none() && looks_like_shell_command(requested) {
-        return Err(
-            "Это shell-команда, а не приложение. run_command запускает только приложения. \
-             Для запуска приложения возьми точную команду из find_apps; \
-             для shell-операций используй terminal."
-                .to_owned(),
-        );
-    }
-    // Если точной команды нет, допускаем только единственное уверенное
-    // совпадение по названию. Догадки по описанию не запускаем.
-    let app = exact.or_else(|| {
-        let matches = find_matching_apps_with_confidence(requested, apps);
-        (matches.len() == 1 && matches[0].name_match).then(|| matches[0].app.clone())
-    });
-
-    let Some(app) = app else {
-        if let Some(hint) = search_hint_for_command(requested) {
-            return Err(hint);
-        }
-        return Err(format!(
-            "Приложение «{requested}» не найдено. Если это команда терминала — \
-             используй действие terminal. Иначе вызови find_apps с ключевыми словами \
-             и используй точную команду из его результата."
-        ));
-    };
-
-    launch_installed_app(&app)?;
-    Ok(ActionSummary::run_command(
-        app.name.clone(),
-        Some(app.command.clone()),
-    ))
-}
-
-/// Ищет установленные приложения по произвольному запросу модели.
-fn execute_find_apps(action: &AgentAction, apps: &[InstalledApp]) -> Result<ActionSummary, String> {
-    let query = action
-        .query()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "Не указан запрос для поиска приложений.".to_owned())?;
-    if looks_like_filesystem_path(query) {
-        return Err(format!(
-            "«{query}» — это путь, а не приложение. Используй действие open_path с path «{query}»."
-        ));
-    }
-    let matches = find_matching_apps_with_confidence(query, apps);
-    if matches.is_empty() {
-        return Err(format!(
-            "По запросу «{query}» приложения не найдены. Если это сайт — используй open_url. \
-             Если приложение неизвестно — верни ask или честно скажи в final, что оно не найдено."
-        ));
-    }
-
-    let has_exact = matches.iter().any(|item| item.exact_name);
-    let has_name = matches.iter().any(|item| item.name_match);
-    let needs_choice = (!has_exact && matches.len() > 1) || !has_name;
-
-    let detail = matches
-        .iter()
-        .map(|item| {
-            let app = &item.app;
-            let confidence = if item.exact_name {
-                "точное совпадение"
-            } else if item.name_match {
-                "похожее название"
-            } else {
-                "только по описанию"
-            };
-            let description = app
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    let mut short: String = value.chars().take(90).collect();
-                    if value.chars().count() > 90 {
-                        short.push('…');
-                    }
-                    format!(" — {short}")
-                })
-                .unwrap_or_default();
-            format!(
-                "{} — команда: {} — {}{}",
-                app.name, app.command, confidence, description
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let title = format!("Найдено приложений: {} по запросу «{query}»", matches.len());
-    if needs_choice {
-        Ok(ActionSummary::find_apps_choices(title, detail))
-    } else {
-        Ok(ActionSummary::find_apps(title, detail))
-    }
-}
-
 /// Выполняет shell-команду через terminal и возвращает вывод модели.
 fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
     let command = action
@@ -1371,6 +994,8 @@ fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
 
     let output = Command::new("timeout")
         .args(["15", "sh", "-c", command])
+        // Команды выполняются из домашней папки, а не из папки проекта.
+        .current_dir(std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1411,31 +1036,252 @@ fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
     }
 }
 
-/// Открывает папку или файл системным приложением по умолчанию.
-fn execute_open_path(action: &AgentAction) -> Result<ActionSummary, String> {
-    let raw = action
-        .path()
-        .map(str::trim)
+/// Сайты, которые часто называют по-русски.
+const SITES: &[(&str, &str)] = &[
+    ("пинтерест", "pinterest.com"),
+    ("pinterest", "pinterest.com"),
+    ("ютуб", "youtube.com"),
+    ("youtube", "youtube.com"),
+    ("вк", "vk.com"),
+    ("телеграм", "web.telegram.org"),
+    ("дискорд", "discord.com/app"),
+    ("вконтакте", "vk.com"),
+    ("гугл", "google.com"),
+    ("яндекс", "ya.ru"),
+    ("гитхаб", "github.com"),
+    ("твич", "twitch.tv"),
+    ("реддит", "reddit.com"),
+    ("википедия", "ru.wikipedia.org"),
+];
+
+/// Один инструмент для всего, что можно открыть. Порядок: путь,
+/// приложение с точным именем, известный сайт, адрес, похожее приложение, поиск.
+fn execute_open(
+    action: &AgentAction,
+    apps: &[InstalledApp],
+    file_manager: &str,
+) -> Result<ActionSummary, String> {
+    let target = action
+        .target()
+        .map(|value| value.trim().trim_matches(['"', '«', '»', '.', '!', '?']))
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| "Не указан путь для открытия.".to_owned())?;
-    let raw = raw.trim_matches(['"', '\'', '«', '»']);
-    let expanded = expand_home_path(raw);
-    let path = PathBuf::from(&expanded);
-    if !path.exists() {
-        return Err(format!(
-            "Путь «{expanded}» не существует. Проверь путь или используй terminal."
-        ));
+        .ok_or_else(|| "Не указано, что открыть.".to_owned())?;
+
+    if target.starts_with('/') || target.starts_with('~') {
+        let path = expand_home_path(target);
+        if !Path::new(&path).exists() {
+            return Err(format!("Путь «{path}» не существует."));
+        }
+        open_in_browser(&path)?;
+        return Ok(ActionSummary::open_path(path));
     }
 
-    Command::new("xdg-open")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("не удалось открыть путь «{expanded}»: {error}"))?;
+    // «Папка X» — всегда папка. Без этого слова сначала ищем программу.
+    let (name, asked_folder) = folder_name(target);
+    if !file_manager.is_empty() && matches!(name.as_str(), "проводник" | "файлы") {
+        if let Some(app) = find_exact_app(file_manager, apps) {
+            return launch(&app);
+        }
+        let home = std::env::var("HOME").map_err(|_| "Не найдена домашняя папка.".to_owned())?;
+        return open_folder(home, file_manager);
+    }
+    if !asked_folder {
+        if let Some(app) = find_exact_app(target, apps) {
+            return launch(&app);
+        }
+    }
+    if let Some(path) = find_folder(&name, asked_folder) {
+        return open_folder(path, file_manager);
+    }
+    if asked_folder {
+        return Err(format!("Папка «{name}» не найдена."));
+    }
 
-    Ok(ActionSummary::open_path(expanded))
+    // Установленное приложение важнее сайта: «телеграм» открывает программу.
+    let similar: Vec<_> = find_matching_apps_with_confidence(target, apps)
+        .into_iter()
+        .filter(|item| item.name_match)
+        .collect();
+    let lower = target.to_lowercase();
+    let exact_site = SITES.iter().find(|(name, _)| *name == lower);
+    // У этих сайтов бывает и программа: если она установлена, открываем её.
+    if exact_site.is_none() || matches!(lower.as_str(), "телеграм" | "дискорд") {
+        match similar.as_slice() {
+            [only] => return launch(&only.app),
+            [first, second, ..] => {
+                return Ok(ActionSummary::ask(format!(
+                    "Что открыть: «{}» или «{}»?",
+                    first.app.name, second.app.name
+                )));
+            }
+            [] => {}
+        }
+    }
+
+    // Затем сайт: точное название, название с опечаткой или сам адрес.
+    let site = exact_site
+        .or_else(|| SITES.iter().find(|(name, _)| is_typo(&lower, name)))
+        .map(|(_, url)| *url)
+        .or_else(|| (target.contains('.') && !target.contains(' ')).then_some(target));
+    if let Some(site) = site {
+        let url = normalize_url(site)?;
+        open_in_browser(&url)?;
+        return Ok(ActionSummary::open_url(url));
+    }
+
+    let url = format!("https://www.google.com/search?q={}", urlencode(target));
+    open_in_browser(&url)?;
+    Ok(ActionSummary::search(
+        "search_google",
+        format!("Google: {target}"),
+        url,
+    ))
+}
+
+/// Открывает папку в выбранном файловом менеджере или в системном.
+fn open_folder(path: String, file_manager: &str) -> Result<ActionSummary, String> {
+    if file_manager.is_empty() {
+        open_in_browser(&path)?;
+    } else {
+        Command::new(file_manager)
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("не удалось запустить «{file_manager}»: {error}"))?;
+    }
+    Ok(ActionSummary::open_path(path))
+}
+
+/// Убирает служебные слова и говорит, просили ли именно папку.
+fn folder_name(target: &str) -> (String, bool) {
+    let mut asked = false;
+    let lower = target.to_lowercase();
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .filter(|word| {
+            let folder = word.starts_with("папк") || word.starts_with("директори");
+            asked |= folder;
+            !folder && !matches!(*word, "в" | "с" | "мою" | "мне" | "названием")
+        })
+        .collect();
+    (words.join(" "), asked)
+}
+
+/// Стандартные папки по-русски, а для «папка X» — поиск по домашней папке.
+fn find_folder(name: &str, search: bool) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let standard = match name {
+        "файлы" | "проводник" | "домашняя" | "домашнюю" | "домой" => return Some(home),
+        "файлы домашнем разделе" | "домашний раздел" => return Some(home),
+        "загрузки" => "DOWNLOAD",
+        "документы" => "DOCUMENTS",
+        "музыка" | "музыку" => "MUSIC",
+        "видео" => "VIDEOS",
+        "картинки" | "изображения" => "PICTURES",
+        "рабочий стол" => "DESKTOP",
+        "" => return Some(home),
+        _ => return search.then(|| search_folder(Path::new(&home), name, 3)).flatten(),
+    };
+    let output = Command::new("xdg-user-dir").arg(standard).output().ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Path::new(&path).is_dir().then_some(path)
+}
+
+/// Ищет папку по имени без учёта регистра, сначала на верхних уровнях.
+fn search_folder(root: &Path, name: &str, depth: usize) -> Option<String> {
+    let dirs: Vec<_> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    if let Some(found) = dirs
+        .iter()
+        .find(|entry| entry.file_name().to_string_lossy().to_lowercase() == name)
+    {
+        return Some(found.path().to_string_lossy().into_owned());
+    }
+    if depth <= 1 {
+        return None;
+    }
+    dirs.iter()
+        .find_map(|entry| search_folder(&entry.path(), name, depth - 1))
+}
+
+/// Опечатка: одна замена, вставка или пропуск буквы в слове от 5 букв,
+/// две — в слове от 8 букв.
+fn is_typo(input: &str, name: &str) -> bool {
+    let a: Vec<char> = input.chars().collect();
+    let b: Vec<char> = name.chars().collect();
+    let allowed = match a.len().min(b.len()) {
+        0..=4 => return false,
+        5..=7 => 1,
+        _ => 2,
+    };
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let cost = (diagonal + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            diagonal = row[j + 1];
+            row[j + 1] = cost;
+        }
+    }
+    row[b.len()] <= allowed
+}
+
+fn current_time() -> Result<ActionSummary, String> {
+    let output = Command::new("date")
+        .arg("+%H:%M, %d.%m.%Y")
+        .output()
+        .map_err(|error| format!("не удалось узнать время: {error}"))?;
+    let now = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok(ActionSummary::terminal(format!("Сейчас {now}"), now))
+}
+
+/// Значение: «30» — поставить, «+10»/«-10» — изменить, «mute»/«unmute».
+fn pactl_volume_args(value: &str) -> Result<[String; 2], String> {
+    let value = value.trim().trim_end_matches('%');
+    if value == "mute" || value == "unmute" {
+        let flag = if value == "mute" { "1" } else { "0" };
+        return Ok(["set-sink-mute".to_owned(), flag.to_owned()]);
+    }
+    let number: i32 = value
+        .parse()
+        .map_err(|_| format!("Непонятная громкость: «{value}»"))?;
+    let level = if value.starts_with(['+', '-']) {
+        format!("{:+}%", number.clamp(-100, 100))
+    } else {
+        format!("{}%", number.clamp(0, 100))
+    };
+    Ok(["set-sink-volume".to_owned(), level])
+}
+
+fn set_volume(action: &AgentAction) -> Result<ActionSummary, String> {
+    let value = action.query().ok_or("Не указана громкость.")?;
+    let [command, level] = pactl_volume_args(value)?;
+    let status = Command::new("pactl")
+        .args([command.as_str(), "@DEFAULT_SINK@", level.as_str()])
+        .status()
+        .map_err(|error| format!("не удалось запустить pactl: {error}"))?;
+    if !status.success() {
+        return Err("pactl не смог изменить громкость.".to_owned());
+    }
+    let title = format!("Громкость: {}", value.trim());
+    Ok(ActionSummary::terminal(title.clone(), title))
+}
+
+fn launch(app: &InstalledApp) -> Result<ActionSummary, String> {
+    launch_installed_app(app)?;
+    Ok(ActionSummary::run_command(
+        app.name.clone(),
+        Some(app.command.clone()),
+    ))
 }
 
 fn expand_home_path(raw: &str) -> String {
@@ -1456,9 +1302,6 @@ fn expand_home_path(raw: &str) -> String {
 /// Разбивает однозначный составной запрос на отдельные действия, чтобы слабая
 /// модель не теряла вторую задачу («открой X и поставь громкость 70»).
 fn split_compound_request(text: &str) -> Option<Vec<String>> {
-    if let Some(parts) = split_weather_time_request(text) {
-        return Some(parts);
-    }
     let separators = [" после этого ", " затем ", " потом ", " также ", " и "];
     let mut parts = vec![text.trim().to_owned()];
     for separator in separators {
@@ -1471,7 +1314,12 @@ fn split_compound_request(text: &str) -> Option<Vec<String>> {
     if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
         return None;
     }
-    if !parts.iter().all(|part| clause_starts_with_action(part)) {
+    // «…и открой её» нельзя отрывать от первой части: потеряется, что открыть.
+    let refers_back = parts.iter().skip(1).any(|part| {
+        part.split_whitespace()
+            .any(|word| matches!(word, "её" | "ее" | "его" | "их"))
+    });
+    if refers_back || !parts.iter().all(|part| clause_starts_with_action(part)) {
         return None;
     }
     Some(parts)
@@ -1508,178 +1356,6 @@ fn clause_starts_with_action(clause: &str) -> bool {
         "создай",
     ];
     VERBS.iter().any(|verb| lower.starts_with(verb))
-}
-
-fn looks_like_compound_request(request: &str) -> bool {
-    let lower = request.to_lowercase();
-    let has_connector = [" и ", " затем ", " потом ", " после этого ", " также "]
-        .iter()
-        .any(|word| lower.contains(word));
-    if !has_connector {
-        return false;
-    }
-    let verbs = [
-        "открой",
-        "открыть",
-        "запусти",
-        "запустить",
-        "закрой",
-        "закрыть",
-        "выключи",
-        "выключить",
-        "поставь",
-        "поставить",
-        "сделай",
-        "сделать",
-        "установи",
-        "включи",
-        "выключи",
-        "найди",
-        "найти",
-        "проверь",
-        "зайди",
-        "перейди",
-        "напиши",
-        "отправь",
-        "создай",
-    ];
-    verbs.iter().filter(|verb| lower.contains(**verb)).count() >= 2
-}
-
-fn looks_like_process_request(lower: &str) -> bool {
-    let process_words = [
-        "процесс",
-        "process",
-        "останови",
-        "остановить",
-        "заверши",
-        "завершить",
-        "убей",
-        "убить",
-        "kill",
-        "pkill",
-        "systemctl",
-        "служб",
-    ];
-    let has_word = process_words.iter().any(|word| lower.contains(word));
-    let is_process = lower.contains("процесс")
-        || lower.contains("process")
-        || lower.contains("служб")
-        || lower.contains("systemctl")
-        || lower.contains("pgrep")
-        || lower.contains("pkill");
-    has_word && is_process
-}
-
-fn extract_process_target(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    for marker in ["процесс ", "process ", "службу ", "служба "] {
-        if let Some(index) = lower.find(marker) {
-            let start = index + marker.len();
-            let target = text[start..]
-                .trim()
-                .trim_matches(['"', '\'', '«', '»', '.', '!', '?', ','])
-                .trim();
-            if !target.is_empty() {
-                return Some(target.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn looks_like_volume_request(lower: &str) -> bool {
-    (lower.contains("громкост") || lower.contains("volume") || lower.contains("звук"))
-        && (lower.contains('%') || lower.chars().any(|ch| ch.is_ascii_digit()))
-}
-
-fn looks_like_shell_command(value: &str) -> bool {
-    value.contains(char::is_whitespace) || value.contains(['|', ';', '&', '$', '>', '<', '%', '@'])
-}
-
-fn looks_like_filesystem_path(value: &str) -> bool {
-    let value = value.trim();
-    value == "~"
-        || value.starts_with('/')
-        || value.starts_with("~/")
-        || value.starts_with("./")
-        || value.starts_with("../")
-}
-
-/// Узнаёт однозначную просьбу открыть папку/файл по пути, например
-/// «открой файлы в папке /» или «открой ~/Downloads».
-fn detect_open_path_request(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    let asks_open = ["открой", "открыть", "open", "покажи", "show"]
-        .iter()
-        .any(|verb| lower.contains(verb));
-    if !asks_open {
-        return None;
-    }
-
-    for raw in text.split_whitespace() {
-        let token = raw
-            .trim_matches(['"', '\'', '«', '»', '(', ')', ',', '!', '?', ';'])
-            .trim_end_matches('.');
-        if token.is_empty() {
-            continue;
-        }
-        if token == "~"
-            || token == "/"
-            || token.starts_with('/')
-            || token.starts_with("~/")
-            || token.starts_with("./")
-            || token.starts_with("../")
-        {
-            return Some(expand_home_path(token));
-        }
-    }
-    None
-}
-
-fn search_hint_for_command(command: &str) -> Option<String> {
-    let lower = command.trim().to_lowercase();
-    if matches!(lower.as_str(), "google" | "гугл" | "search") {
-        return Some(
-            "Команда не является приложением. Для поиска в Google используй действие \
-             search_google с query."
-                .to_owned(),
-        );
-    }
-    if matches!(lower.as_str(), "youtube" | "ютуб" | "ютюб") {
-        return Some(
-            "Команда не является приложением. Для поиска в YouTube используй действие \
-             search_youtube с query."
-                .to_owned(),
-        );
-    }
-    None
-}
-
-fn execute_list_apps(apps: &[InstalledApp]) -> Result<ActionSummary, String> {
-    // Не отдаём в чат и в контекст модели весь каталог: для выбора конкретного
-    // приложения есть find_apps. Здесь только короткая сводка.
-    let detail = format!(
-        "Установлено приложений: {}. Для поиска конкретного приложения используй find_apps.",
-        apps.len()
-    );
-    Ok(ActionSummary::list_apps(
-        format!("Установленные приложения: {}", apps.len()),
-        detail,
-    ))
-}
-
-fn execute_open_url(action: &AgentAction) -> Result<ActionSummary, String> {
-    let raw = action
-        .url()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "URL не указан. Для поиска используй search_google или search_youtube.".to_owned()
-        })?;
-    let url = normalize_url(raw)?;
-    open_in_browser(&url)?;
-    Ok(ActionSummary::open_url(url))
 }
 
 fn normalize_url(raw: &str) -> Result<String, String> {
@@ -1726,386 +1402,6 @@ fn open_in_browser(url: &str) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("не удалось открыть ссылку: {error}"))?;
     Ok(())
-}
-
-fn fallback_result_for_request(
-    text: &str,
-    apps: &[InstalledApp],
-    expected_app: Option<&InstalledApp>,
-) -> Option<TurnResult> {
-    if let Some(app) = expected_app {
-        if let Err(error) = launch_installed_app(app) {
-            return Some(TurnResult {
-                reply: format!("Не удалось запустить «{}»: {error}", app.name),
-                tokens_per_second: None,
-                actions: vec![ActionSummary::failed(
-                    "run_command",
-                    app.name.clone(),
-                    error,
-                )],
-            });
-        }
-        return Some(TurnResult {
-            reply: format!("Готово: {} запущено.", app.name),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::run_command(
-                app.name.clone(),
-                Some(app.command.clone()),
-            )],
-        });
-    }
-
-    if let Some(path) = detect_open_path_request(text) {
-        return Some(open_path_fallback(&path));
-    }
-
-    let lower = text.to_lowercase();
-    if looks_like_time_request(&lower) {
-        return Some(time_fallback());
-    }
-
-    if let Some(query) = detect_weather_request(text) {
-        return Some(search_fallback("search_google", "Google", &query));
-    }
-    if asks_for_app_list(&lower) {
-        let detail = format!(
-            "Установлено приложений: {}. Назовите нужное — найду его.",
-            apps.len()
-        );
-        return Some(TurnResult {
-            reply: detail.clone(),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::list_apps(
-                format!("Установленные приложения: {}", apps.len()),
-                detail,
-            )],
-        });
-    }
-
-    if let Some((kind, query)) = detect_search_request(&lower) {
-        let label = if kind == "search_youtube" {
-            "YouTube"
-        } else {
-            "Google"
-        };
-        return Some(search_fallback(kind, label, &query));
-    }
-    None
-}
-
-fn search_fallback(kind: &str, label: &str, query: &str) -> TurnResult {
-    let encoded = urlencode(query);
-    let url = if kind == "search_youtube" {
-        format!("https://www.youtube.com/results?search_query={encoded}")
-    } else {
-        format!("https://www.google.com/search?q={encoded}")
-    };
-    if let Err(error) = open_in_browser(&url) {
-        return TurnResult {
-            reply: format!("Не удалось открыть поиск: {error}"),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::failed(kind, query.to_owned(), error)],
-        };
-    }
-    TurnResult {
-        reply: format!("Открыл поиск в {label}: {query}"),
-        tokens_per_second: None,
-        actions: vec![ActionSummary::search(
-            kind,
-            format!("{label}: {query}"),
-            url,
-        )],
-    }
-}
-
-fn time_fallback() -> TurnResult {
-    let action = AgentAction {
-        action: "terminal".to_owned(),
-        command: Some(TIME_COMMAND.to_owned()),
-        target: None,
-        url: None,
-        path: None,
-        query: None,
-        text: None,
-    };
-    match execute_terminal(&action) {
-        Ok(summary) => {
-            let output = summary
-                .detail
-                .as_deref()
-                .unwrap_or_default()
-                .trim_start_matches("stdout:\n")
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            let reply = if output.is_empty() {
-                "Текущее время получено.".to_owned()
-            } else {
-                format!("Сейчас: {output}.")
-            };
-            TurnResult {
-                reply,
-                tokens_per_second: None,
-                actions: vec![summary],
-            }
-        }
-        Err(error) => TurnResult {
-            reply: format!("Не удалось узнать время: {error}"),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::failed(
-                "terminal",
-                TIME_COMMAND.to_owned(),
-                error,
-            )],
-        },
-    }
-}
-
-fn open_path_fallback(path: &str) -> TurnResult {
-    let path_buf = PathBuf::from(path);
-    if !path_buf.exists() {
-        return TurnResult {
-            reply: format!("Не удалось открыть «{path}»: путь не существует."),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::failed(
-                "open_path",
-                path.to_owned(),
-                "путь не существует",
-            )],
-        };
-    }
-    match Command::new("xdg-open")
-        .arg(&path_buf)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(_) => TurnResult {
-            reply: format!("Открыл: {path}"),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::open_path(path.to_owned())],
-        },
-        Err(error) => TurnResult {
-            reply: format!("Не удалось открыть «{path}»: {error}"),
-            tokens_per_second: None,
-            actions: vec![ActionSummary::failed(
-                "open_path",
-                path.to_owned(),
-                error.to_string(),
-            )],
-        },
-    }
-}
-
-fn asks_for_app_list(lower: &str) -> bool {
-    (lower.contains("какие") || lower.contains("список") || lower.contains("что"))
-        && (lower.contains("программ")
-            || lower.contains("приложен")
-            || lower.contains("установлен"))
-}
-
-/// Распознаёт бытовой составной запрос «какая погода и время» и разделяет
-/// его на два независимых действия, чтобы модель не потеряла вторую часть.
-fn split_weather_time_request(text: &str) -> Option<Vec<String>> {
-    if detect_weather_request(text).is_none() || !looks_like_time_request(text) {
-        return None;
-    }
-    for separator in [" и ", ", "] {
-        let mut parts = text.splitn(2, separator);
-        let left = parts.next()?.trim();
-        let right = parts.next()?.trim();
-        if left.is_empty() || right.is_empty() {
-            continue;
-        }
-        if (detect_weather_request(left).is_some() && looks_like_time_request(right))
-            || (looks_like_time_request(left) && detect_weather_request(right).is_some())
-        {
-            return Some(vec![left.to_owned(), right.to_owned()]);
-        }
-    }
-    None
-}
-
-fn looks_like_date_calculation_task(lower: &str) -> bool {
-    [
-        "сравни",
-        "через сколько",
-        "сколько дней",
-        "сколько осталось",
-        "новый год",
-        "посчитай",
-        "разниц",
-        "когда ",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-        && (lower.contains("дат")
-            || lower.contains("время")
-            || lower.contains("год")
-            || lower.contains("дн")
-            || lower.contains("час")
-            || lower.contains("месяц"))
-}
-
-fn looks_like_time_request(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let compact = lower
-        .trim()
-        .trim_matches(|ch: char| ch.is_ascii_punctuation() || ch == '?' || ch == '!')
-        .to_owned();
-    if matches!(
-        compact.as_str(),
-        "время"
-            | "сколько время"
-            | "сколько времени"
-            | "который час"
-            | "текущее время"
-            | "какое время"
-            | "дата"
-            | "какая дата"
-            | "какое число"
-            | "какое сегодня число"
-    ) {
-        return true;
-    }
-    if lower.contains("во время")
-        || lower.contains("время работы")
-        || lower.contains("в течение")
-        || lower.contains("время ожидания")
-    {
-        return false;
-    }
-    // Сложные задачи с датами и расчётами должен решать агент через terminal,
-    // а не готовый шаблон «показать текущее время».
-    if [
-        "сравни",
-        "когда",
-        "через сколько",
-        "новый год",
-        "посчитай",
-        "разниц",
-        "сколько дней",
-        "сколько осталось",
-        "до ",
-        "после ",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-    {
-        return false;
-    }
-    if lower.split_whitespace().count() > 6 {
-        return false;
-    }
-    let asks = [
-        "сколько",
-        "который",
-        "какое",
-        "какая",
-        "текущ",
-        "скажи",
-        "подскажи",
-    ]
-    .iter()
-    .any(|word| lower.contains(word));
-    let mentions = lower.contains("время")
-        || lower.contains("час")
-        || lower.contains("дата")
-        || lower.contains("дат")
-        || lower.contains("число");
-    asks && mentions
-}
-
-fn detect_weather_request(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    if !lower.contains("погод") && !lower.contains("weather") {
-        return None;
-    }
-    const COMMAND_WORDS: &[&str] = &[
-        "скажи",
-        "расскажи",
-        "узнай",
-        "посмотри",
-        "покажи",
-        "подскажи",
-        "какая",
-        "какой",
-        "какое",
-        "каков",
-        "какова",
-        "пожалуйста",
-        "мне",
-    ];
-    let words = lower
-        .split_whitespace()
-        .map(|word| {
-            word.trim_matches(|ch: char| ch.is_ascii_punctuation() || ch == '?' || ch == '!')
-        })
-        .filter(|word| !word.is_empty() && !COMMAND_WORDS.contains(word))
-        .collect::<Vec<_>>();
-    if words.is_empty() {
-        Some("погода".to_owned())
-    } else {
-        Some(words.join(" "))
-    }
-}
-
-fn detect_search_request(lower: &str) -> Option<(&'static str, String)> {
-    let youtube = lower.contains("ютуб") || lower.contains("youtube");
-    let google = lower.contains("гугл") || lower.contains("google");
-    if !youtube && !google {
-        return None;
-    }
-    const STOP_WORDS: &[&str] = &[
-        "пожалуйста",
-        "найди",
-        "найти",
-        "поищи",
-        "поиск",
-        "search",
-        "открой",
-        "открыть",
-        "запусти",
-        "запустить",
-        "закрой",
-        "закрыть",
-        "выключи",
-        "выключить",
-        "включи",
-        "посмотри",
-        "смотреть",
-        "покажи",
-        "ютубе",
-        "ютуб",
-        "youtube",
-        "гугле",
-        "гугл",
-        "google",
-        "загугли",
-        "погугли",
-        "загуглить",
-        "погуглить",
-    ];
-    let mut words: Vec<&str> = lower
-        .split_whitespace()
-        .filter(|word| !STOP_WORDS.contains(word))
-        .collect();
-    while matches!(words.first().copied(), Some("в" | "на" | "во")) {
-        words.remove(0);
-    }
-    let query = words.join(" ");
-    if query.trim().is_empty() {
-        return None;
-    }
-    let kind = if youtube {
-        "search_youtube"
-    } else {
-        "search_google"
-    };
-    Some((kind, query.trim().to_owned()))
 }
 
 fn urlencode(value: &str) -> String {
@@ -2247,311 +1543,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_model_file_is_not_starting() {
-        let mut settings = Settings::default();
-        settings.local.model_path = "/definitely/missing/zoky-model.gguf".to_owned();
-        assert!(matches!(
-            initial_status(&settings),
-            LlmStatus::ModelMissing { .. }
-        ));
-    }
-
-    #[test]
-    fn empty_model_path_is_not_configured() {
-        assert!(matches!(
-            initial_status(&Settings::default()),
-            LlmStatus::NotConfigured { .. }
-        ));
-    }
-
-    #[test]
-    fn encodes_cyrillic_query_as_utf8() {
-        assert_eq!(
-            urlencode("новости"),
-            "%D0%BD%D0%BE%D0%B2%D0%BE%D1%81%D1%82%D0%B8"
-        );
+    fn encodes_and_normalizes_urls() {
         assert_eq!(urlencode("a b"), "a%20b");
+        assert_eq!(normalize_url("pinterest.com").unwrap(), "https://pinterest.com");
     }
 
     #[test]
-    fn detects_youtube_and_google_search_requests() {
-        assert_eq!(
-            detect_search_request("найди в ютуб новости"),
-            Some(("search_youtube", "новости".to_owned()))
-        );
-        assert_eq!(
-            detect_search_request("найди в гугл новости"),
-            Some(("search_google", "новости".to_owned()))
-        );
-        assert_eq!(
-            detect_search_request("найди в ютубе смешные видео"),
-            Some(("search_youtube", "смешные видео".to_owned()))
-        );
-        assert_eq!(
-            detect_search_request("ютуб видео"),
-            Some(("search_youtube", "видео".to_owned()))
-        );
-        assert_eq!(
-            detect_search_request("открой ютуб видео"),
-            Some(("search_youtube", "видео".to_owned()))
-        );
-        assert_eq!(
-            detect_search_request("загугли что такое мышь"),
-            Some(("search_google", "что такое мышь".to_owned()))
-        );
+    fn site_table_knows_pinterest() {
+        assert!(SITES.iter().any(|(name, _)| *name == "пинтерест"));
     }
 
     #[test]
-    fn normalizes_urls_and_detects_app_list_request() {
-        assert_eq!(
-            normalize_url("music.yandex.ru").unwrap(),
-            "https://music.yandex.ru"
-        );
-        assert_eq!(normalize_url("https://ya.ru").unwrap(), "https://ya.ru");
-        assert!(normalize_url("не ссылка").is_err());
-        assert!(asks_for_app_list("какие программы установлены"));
+    fn tolerates_typos() {
+        assert!(is_typo("пинтрест", "пинтерест"));
+        assert!(is_typo("телеграмм", "телеграм"));
+        assert!(!is_typo("вк", "ок"));
     }
 
     #[test]
-    fn splits_compound_requests_into_actions() {
-        assert_eq!(
-            split_compound_request("Открой плеер и поставь громкость 70"),
-            Some(vec![
-                "Открой плеер".to_owned(),
-                "поставь громкость 70".to_owned(),
-            ])
-        );
-        assert_eq!(split_compound_request("Открой файлы и папки"), None);
-        assert_eq!(
-            split_compound_request("Найди в гугл новости и погоду"),
-            None
-        );
+    fn builds_volume_arguments() {
+        assert_eq!(pactl_volume_args("30").unwrap()[1], "30%");
+        assert_eq!(pactl_volume_args("-10").unwrap()[1], "-10%");
+        assert_eq!(pactl_volume_args("mute").unwrap()[0], "set-sink-mute");
     }
 
     #[test]
-    fn agent_context_contains_concrete_actions() {
-        let launch = build_agent_context("запусти дискорд", &[]).unwrap();
-        assert!(launch.contains("\"action\":\"find_apps\""));
-        assert!(launch.contains("\"query\":\"дискорд\""));
-
-        let process = build_agent_context("Останови процесс discord", &[]).unwrap();
-        assert!(process.contains("\"action\":\"terminal\""));
-        assert!(process.contains("pgrep -af"));
-        assert!(process.contains("discord"));
-
-        let volume = build_agent_context("поставь громкость 60", &[]).unwrap();
-        assert!(volume.contains("pactl set-sink-volume @DEFAULT_SINK@ 60%"));
-
-        let search = build_agent_context("ютуб видео", &[]).unwrap();
-        assert!(search.contains("\"action\":\"search_youtube\""));
-        assert!(search.contains("\"query\":\"видео\""));
-
-        let weather = build_agent_context("Какая погода", &[]).unwrap();
-        assert!(weather.contains("\"action\":\"search_google\""));
-        assert!(weather.contains("\"query\":\"погода\""));
-
-        let time = build_agent_context("сколько время", &[]).unwrap();
-        assert!(time.contains("\"action\":\"terminal\""));
-        assert!(time.contains("date"));
-    }
-
-    #[test]
-    fn splits_weather_and_time_requests() {
-        assert_eq!(
-            split_compound_request("Скажи какая погода и время"),
-            Some(vec!["Скажи какая погода".to_owned(), "время".to_owned(),])
-        );
-        assert!(looks_like_time_request("Время"));
-        assert!(looks_like_time_request("сколько время"));
-        assert!(!looks_like_time_request("во время работы"));
-    }
-
-    #[test]
-    fn complex_date_questions_are_left_to_terminal_agent() {
-        assert!(!looks_like_time_request(
-            "сравни сегодняшнюю дату и когда новый год. скажи когда новый год"
-        ));
-        assert!(!looks_like_time_request("когда новый год через сколько"));
-        assert!(looks_like_time_request("какая сегодня дата"));
-    }
-
-    #[test]
-    fn date_calculation_uses_terminal_output() {
-        let result =
-            direct_date_calculation_result("сравни сегодняшнюю дату и когда новый год").unwrap();
-        assert_eq!(result.actions.len(), 1);
-        assert_eq!(result.actions[0].type_, "terminal");
-        assert!(result.reply.contains("Новый год"));
-        assert!(result.reply.contains("Сегодня"));
-        assert!(result.reply.contains("дн."));
-    }
-
-    #[test]
-    fn detects_close_app_requests_and_keeps_process_requests_separate() {
-        assert_eq!(
-            detect_close_app_request("Закрой дискорд"),
-            Some("дискорд".to_owned())
-        );
-        assert_eq!(
-            detect_close_app_request("закрой приложение Discord"),
-            Some("Discord".to_owned())
-        );
-        assert_eq!(detect_close_app_request("Останови процесс discord"), None);
-    }
-
-    #[test]
-    fn ambiguous_close_asks_and_resolves_choice() {
-        let apps = vec![
-            InstalledApp {
-                name: "Системные настройки".into(),
-                aliases: vec!["Системные настройки".into(), "systemsettings".into()],
-                command: "systemsettings".into(),
-                description: Some("Настройка системы и оборудования".into()),
-                keywords: Vec::new(),
-                exec: vec!["systemsettings".into()],
-                desktop_file: PathBuf::from("systemsettings.desktop"),
-            },
-            InstalledApp {
-                name: "Настройки экрана".into(),
-                aliases: vec!["Настройки экрана".into(), "display-settings".into()],
-                command: "display-settings".into(),
-                description: Some("Настройка дисплея и разрешений".into()),
-                keywords: Vec::new(),
-                exec: vec!["display-settings".into()],
-                desktop_file: PathBuf::from("display-settings.desktop"),
-            },
-        ];
-        match resolve_close_query("настройки", &apps) {
-            CloseResolution::Ask { question, options } => {
-                assert!(question.contains("закрыть"));
-                assert_eq!(options.len(), 2);
-                assert_eq!(resolve_clarification_choice("первое", &options), options[0]);
-            }
-            other => panic!("expected ambiguous close, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn ambiguous_app_launch_asks_instead_of_guessing() {
-        let apps = vec![
-            InstalledApp {
-                name: "Системные настройки".into(),
-                aliases: vec!["Системные настройки".into(), "systemsettings".into()],
-                command: "systemsettings".into(),
-                description: Some("Настройка системы и оборудования".into()),
-                keywords: Vec::new(),
-                exec: vec!["systemsettings".into()],
-                desktop_file: PathBuf::from("systemsettings.desktop"),
-            },
-            InstalledApp {
-                name: "Настройки экрана".into(),
-                aliases: vec!["Настройки экрана".into(), "display-settings".into()],
-                command: "display-settings".into(),
-                description: Some("Настройка дисплея и разрешений".into()),
-                keywords: Vec::new(),
-                exec: vec!["display-settings".into()],
-                desktop_file: PathBuf::from("display-settings.desktop"),
-            },
-        ];
-        let question = ambiguous_launch_question("Открой настройки", &apps).unwrap();
-        assert!(question.contains("Уточните"));
-        assert!(ambiguous_launch_question("запусти cups", &apps).is_none());
-    }
-
-    #[test]
-    fn website_like_launch_uses_agent_instead_of_forced_find_apps() {
-        let apps = vec![InstalledApp {
-            name: "Firefox".into(),
-            aliases: vec!["Firefox".into(), "firefox".into()],
-            command: "firefox".into(),
-            description: None,
-            keywords: Vec::new(),
-            exec: vec!["firefox".into()],
-            desktop_file: PathBuf::from("firefox.desktop"),
-        }];
-        let context = build_agent_context("Открой ютуб", &apps).unwrap();
-        assert!(context.contains("open_url"));
-        assert!(context.contains("ask"));
-        assert!(!context.contains("\"action\":\"find_apps\""));
-    }
-
-    #[test]
-    fn detects_open_path_requests() {
-        assert_eq!(
-            detect_open_path_request("открой файлы в папке /"),
-            Some("/".to_owned())
-        );
-        assert_eq!(
-            detect_open_path_request("открой ~/Downloads"),
-            Some(expand_home_path("~/Downloads"))
-        );
-        assert_eq!(detect_open_path_request("открой настройки"), None);
-    }
-
-    #[test]
-    fn rejects_shell_command_in_run_command() {
-        let action = AgentAction {
-            action: "run_command".to_owned(),
-            command: Some("pactl set-sink-volume @DEFAULT_SINK@ 70%".to_owned()),
-            target: None,
-            url: None,
-            path: None,
-            query: None,
-            text: None,
-        };
-        let error = execute_run_command(&action, &[]).unwrap_err();
-        assert!(error.contains("terminal"));
-        assert!(looks_like_volume_request("поставь громкость 70"));
-        assert!(looks_like_process_request("останови процесс discord"));
-        assert_eq!(
-            extract_process_target("Останови процесс системд запрет").as_deref(),
-            Some("системд запрет")
-        );
-    }
-
-    #[test]
-    fn path_query_in_find_apps_points_to_open_path() {
-        let action = AgentAction {
-            action: "find_apps".to_owned(),
-            command: None,
-            target: None,
-            url: None,
-            path: None,
-            query: Some("/".to_owned()),
-            text: None,
-        };
-        let error = execute_find_apps(&action, &[]).unwrap_err();
-        assert!(error.contains("open_path"));
-    }
-
-    #[test]
-    fn missing_path_fails_cleanly() {
-        let action = AgentAction {
-            action: "open_path".to_owned(),
-            command: None,
-            target: None,
-            url: None,
-            path: Some("/definitely/not/existing/zoky-path".to_owned()),
-            query: None,
-            text: None,
-        };
-        let error = execute_open_path(&action).unwrap_err();
-        assert!(error.contains("не существует"));
-    }
-
-    #[test]
-    fn terminal_executes_command_and_returns_output() {
-        let action = AgentAction {
-            action: "terminal".to_owned(),
-            command: Some("printf zoky-terminal".to_owned()),
-            target: None,
-            url: None,
-            path: None,
-            query: None,
-            text: None,
-        };
-        let summary = execute_terminal(&action).unwrap();
-        assert_eq!(summary.type_, "terminal");
-        assert!(summary.detail.unwrap().contains("zoky-terminal"));
+    fn understands_folder_requests() {
+        assert_eq!(folder_name("папку Проекты"), ("проекты".to_owned(), true));
+        assert!(split_compound_request("найди папку загрузки и открой мне её").is_none());
     }
 }

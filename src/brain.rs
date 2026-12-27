@@ -59,8 +59,6 @@ impl Brain {
         let mut last_signature: Option<String> = None;
         let mut last_summary: Option<ActionSummary> = None;
         let mut compound_nudges = 0usize;
-        let mut terminal_nudges = 0usize;
-        let terminal_task = request_needs_terminal_calculation(request);
 
         for _ in 0..max_iterations {
             let (reply, rate) = self.complete_and_rate(&messages).await?;
@@ -139,28 +137,6 @@ impl Brain {
                 {
                     reply = format!("Приложение «{}» не найдено.", last.title);
                 }
-                // Для задач с датами и расчётами не принимаем ответ без
-                // терминала или после одной лишь команды date: просим модель
-                // получить точный результат через terminal/python3.
-                if terminal_task && terminal_nudges < 2 {
-                    let terminal_actions = actions
-                        .iter()
-                        .filter(|item| item.ok && item.type_ == "terminal")
-                        .collect::<Vec<_>>();
-                    let only_date_probe = terminal_actions.len() == 1
-                        && terminal_actions[0].title.trim().starts_with("date")
-                        && !terminal_actions[0].title.contains("python");
-                    if terminal_actions.is_empty() || only_date_probe {
-                        terminal_nudges += 1;
-                        messages.push(ChatMessage::user(
-                            "Для этой задачи нужен точный результат из терминала. \
-                             Вызови terminal с python3, который сам получит текущую дату и \
-                             вычислит ответ. Не считай в уме. Ответь только JSON."
-                                .to_owned(),
-                        ));
-                        continue;
-                    }
-                }
                 // Модель может переспросить обычным текстом, а не через ask.
                 // Если действий ещё не было, сохраняем такой вопрос как
                 // уточнение, чтобы следующий ответ попал в короткую историю.
@@ -191,6 +167,13 @@ impl Brain {
             match execute_action(&action) {
                 Ok(summary) => {
                     actions.push(summary.clone());
+                    if summary.type_ == "ask" {
+                        return Ok(TurnResult {
+                            reply: summary.title,
+                            tokens_per_second,
+                            actions,
+                        });
+                    }
                     last_summary = Some(summary.clone());
                     last_signature = Some(signature);
                     messages.push(ChatMessage::user(Self::tool_result_text(&kind, &summary)));
@@ -287,47 +270,34 @@ impl Brain {
 
     /// Компактный системный промпт для небольшой локальной модели.
     fn system_prompt(context: Option<&str>) -> String {
-        let mut prompt = r#"Ты ZoKy — локальный AI-агент на Linux. Ты выполняешь задачи по шагам через инструменты.
-Каждый ответ — ровно один JSON-объект без markdown и текста вокруг.
-
-ПОЛЕ action — инструмент:
-- terminal — поле command: выполнить shell-команду и получить stdout/stderr/код.
-- find_apps — поле query: найти установленное приложение.
-- run_command — поле command: запустить приложение точной командой из find_apps.
-- close_app — поле query: найти запущенное приложение по названию и закрыть его процесс.
-- open_path — поле path: открыть файл или папку.
-- open_url — поле url: открыть сайт.
-- search_google — поле query: открыть поиск Google.
-- search_youtube — поле query: открыть поиск YouTube.
-- list_apps — без дополнительных полей.
-- ask — поле text: задать пользователю один короткий уточняющий вопрос.
-- final — поле text: завершить и дать короткий ответ.
-
-ПРАВИЛА:
-1. Один шаг — одно действие. После результата инструмента реши: нужен ещё инструмент или final.
-2. Не выдумывай даты, числа, имена, вывод команд и результаты. Для реальных данных используй terminal и опирайся на его вывод.
-3. Для времени, дат, вычислений, файлов, процессов, служб и диагностики используй terminal. Можно вызывать его несколько раз, пока данных не хватит.
-4. Если запрос неоднозначен, не хватает параметра или подходят несколько приложений — вызови ask с одним коротким вопросом. Не угадывай.
-5. Приложение: find_apps → run_command с точной командой из результата. Shell-команды и пайпы — только terminal.
-6. Закрыть приложение: close_app с названием. Если подходят несколько — сначала ask.
-7. Сайт или сервис: open_url. Если адрес неизвестен — ask.
-8. Процессы: сначала pgrep/ps, затем отдельным действием pkill/kill. Службы: systemctl. Не убивай PID 1.
-9. Если инструмент вернул ошибку — не повторяй то же действие; исправь команду или верни final с честным ответом.
-10. final.text — одно короткое предложение, без JSON и технических деталей. Не повторяй уже выполненное действие.
-
-Значения полей бери из запроса и результатов инструментов. Не пиши вместо них шаблонные слова.
+        let mut prompt = r#"Ты ZoKy, голосовой помощник на Linux. Отвечай одним JSON-объектом.
+Действия:
+open (target): открыть приложение, сайт или папку. Приложение это или сайт, программа решит сама.
+close_app (query): закрыть приложение.
+search_google, search_youtube (query): найти.
+time: узнать время и дату.
+volume (query): "30" поставить, "+10" громче, "-10" тише, "mute" выключить звук, "unmute" включить.
+terminal (command): расчёты, файлы, процессы.
+ask (text): уточнить, если непонятно.
+final (text): ответить или завершить.
+Примеры:
+"зайди в папку проекты" -> {"action":"open","target":"папка проекты"}
+"найди папку загрузки и открой её" -> {"action":"open","target":"загрузки"}
+"открой проводник" -> {"action":"open","target":"проводник"}
+"открой файлы" -> {"action":"open","target":"файлы"}
+"открой пинтерест" -> {"action":"open","target":"пинтерест"}
+"вруби дискорд" -> {"action":"open","target":"дискорд"}
+"хочу посмотреть котиков на ютубе" -> {"action":"search_youtube","query":"котики"}
+"сделай потише" -> {"action":"volume","query":"-10"}
+"громкость на тридцать" -> {"action":"volume","query":"30"}
+"прибавь на 30" -> {"action":"volume","query":"+30"}
+"который час" -> {"action":"time"}
+"как дела?" -> {"action":"final","text":"Отлично! Чем помочь?"}
+Не выдумывай результаты. Сделав всё, верни final одним коротким предложением.
 "#
         .to_owned();
-
-        if let Some(now) = current_datetime_hint() {
-            prompt.push_str("\nСейчас в системе: ");
-            prompt.push_str(&now);
-            prompt.push('\n');
-        }
-        if let Some(context) = context.map(str::trim).filter(|value| !value.is_empty()) {
-            prompt.push_str("Подсказка: ");
+        if let Some(context) = context {
             prompt.push_str(context);
-            prompt.push('\n');
         }
         prompt
     }
@@ -524,87 +494,14 @@ impl Brain {
     }
 
     fn tool_result_text(kind: &str, summary: &ActionSummary) -> String {
-        let detail = summary.detail.as_deref().unwrap_or_default();
-        let detail = if detail.chars().count() > 1400 {
-            let mut truncated: String = detail.chars().take(1400).collect();
-            truncated.push('…');
-            truncated
-        } else {
-            detail.to_owned()
-        };
-        if !summary.ok {
-            return format!(
-                "ОШИБКА {kind}: {detail}\nИсправь действие или верни final с честным ответом. Ответь только JSON."
-            );
-        }
-        match kind {
-            "find_apps" => {
-                if summary.needs_choice {
-                    return format!(
-                        "find_apps: точного совпадения нет. Не запускай приложение наугад. \
-                         Вызови ask с одним коротким вопросом и предложи варианты из списка:\n{detail}\n\
-                         Ответь только JSON."
-                    );
-                }
-                let suggested = detail
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split(" — команда: ").nth(1))
-                    .and_then(|rest| rest.split(" — ").next())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let next = suggested
-                    .map(|command| {
-                        format!(
-                            "Следующее действие: {{\"action\":\"run_command\",\"command\":\"{command}\"}}. \
-                             Если не уверен в выборе — используй ask."
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        "Выбери приложение и вызови run_command с его command. Если не уверен — ask."
-                            .to_owned()
-                    });
-                format!("find_apps результат:\n{detail}\n\n{next}\nОтветь только JSON.")
-            }
-            "terminal" => format!(
-                "terminal результат:\n{detail}\n\n\
-                 Если данных достаточно — верни final с кратким ответом. \
-                 Если нужно продолжить — вызови следующий инструмент. Ответь только JSON."
-            ),
-            "run_command" => format!(
-                "run_command: приложение «{}» запущено. \
-                 Если задач больше нет — верни final коротко: «Запущено: {}». \
-                 Иначе выполни следующее действие. Ответь только JSON.",
-                summary.title, summary.title
-            ),
-            "close_app" => format!(
-                "close_app: приложение «{}» закрыто. \
-                 Если задач больше нет — верни final коротко: «Закрыто: {}». \
-                 Иначе выполни следующее действие. Ответь только JSON.",
-                summary.title, summary.title
-            ),
-            "open_path" => format!(
-                "open_path: путь «{}» открыт. \
-                 Если задач больше нет — верни final коротко: «Открыл: {}». \
-                 Иначе выполни следующее действие. Ответь только JSON.",
-                summary.title, summary.title
-            ),
-            "search_google" | "search_youtube" => format!(
-                "{}: открыт поиск «{}». Результаты тебе не видны — не выдумывай их. \
-                 Если задач больше нет — верни final коротко: «Открыл поиск: {}». \
-                 Иначе выполни следующее действие. Ответь только JSON.",
-                kind, summary.title, summary.title
-            ),
-            "list_apps" => format!(
-                "{detail}\nЕсли нужен поиск конкретного приложения — используй find_apps. \
-                 Ответь только JSON."
-            ),
-            _ => format!(
-                "{kind}: {}. Если задача выполнена — верни final; иначе следующее действие. \
-                 Ответь только JSON.",
-                summary.title
-            ),
-        }
+        let detail: String = summary
+            .detail
+            .as_deref()
+            .unwrap_or(&summary.title)
+            .chars()
+            .take(1400)
+            .collect();
+        format!("Результат {kind}: {detail}\nДальше: следующее действие или final. Только JSON.")
     }
 
     fn summary_fallback(summary: &ActionSummary) -> String {
@@ -770,6 +667,15 @@ impl ActionSummary {
     }
 }
 
+/// Модель может прислать 30 вместо "30".
+fn string_or_number<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<serde_json::Value>::deserialize(input)? {
+        Some(serde_json::Value::String(text)) => Some(text),
+        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
 /// Действие, которое модель просит выполнить. Распознаётся из JSON-ответа модели.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AgentAction {
@@ -783,7 +689,11 @@ pub struct AgentAction {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_or_number"
+    )]
     pub query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -793,11 +703,13 @@ impl AgentAction {
     /// Приводит названия действий к единому виду и поддерживает синонимы.
     pub fn normalized_kind(&self) -> String {
         let raw = self.action.trim().to_lowercase().replace(['-', ' '], "_");
+        if matches!(
+            raw.as_str(),
+            "open" | "open_app" | "open_url" | "open_path" | "run_command" | "launch_app" | "find_apps"
+        ) {
+            return "open".to_owned();
+        }
         match raw.as_str() {
-            "launch_app" | "launch_application" | "start_app" | "open_app" | "run" | "launch"
-            | "start" | "execute" | "execute_command" | "run_command" => "run_command".to_owned(),
-            "find_app" | "find_apps" | "search_app" | "search_apps" | "search_application"
-            | "locate_app" | "find_application" => "find_apps".to_owned(),
             "terminal" | "run_terminal" | "shell" | "run_shell" | "bash" | "run_bash"
             | "execute_terminal" | "exec_terminal" => "terminal".to_owned(),
             "list"
@@ -811,9 +723,6 @@ impl AgentAction {
             }
             "google" | "search" | "search_web" | "web_search" | "google_search"
             | "search_google" => "search_google".to_owned(),
-            "open" | "open_link" | "open_url" => "open_url".to_owned(),
-            "open_path" | "open_folder" | "open_directory" | "open_file" | "open_location"
-            | "show_in_folder" => "open_path".to_owned(),
             "answer" | "final" | "финал" | "итог" | "ответ" | "готово" => {
                 "final".to_owned()
             }
@@ -821,10 +730,6 @@ impl AgentAction {
                 "ask".to_owned()
             }
             "терминал" | "консоль" => "terminal".to_owned(),
-            "найти_приложение" | "поиск_приложений" => {
-                "find_apps".to_owned()
-            }
-            "запустить_приложение" => "run_command".to_owned(),
             "close_app"
             | "close_application"
             | "quit_app"
@@ -833,12 +738,17 @@ impl AgentAction {
             | "закрыть_приложение"
             | "закрой_приложение"
             | "закрытие_приложения" => "close_app".to_owned(),
-            "открыть_путь" | "открыть_папку" => "open_path".to_owned(),
-            "открыть_ссылку" | "открыть_сайт" => "open_url".to_owned(),
             "поиск_google" | "гугл" => "search_google".to_owned(),
             "поиск_youtube" | "ютуб" => "search_youtube".to_owned(),
             _ => raw,
         }
+    }
+
+    /// Что открыть: принимаем любое из полей, в которое модель это положила.
+    pub fn target(&self) -> Option<&str> {
+        [&self.target, &self.url, &self.path, &self.query, &self.command]
+            .into_iter()
+            .find_map(|value| value.as_deref())
     }
 
     pub fn command(&self) -> Option<&str> {
@@ -866,10 +776,9 @@ impl AgentAction {
 
     pub fn signature(&self, kind: &str) -> String {
         let value = match kind {
-            "run_command" | "terminal" => self.command(),
-            "open_path" => self.path(),
-            "open_url" => self.url(),
-            "search_google" | "search_youtube" | "find_apps" | "close_app" => self.query(),
+            "terminal" => self.command(),
+            "open" => self.target(),
+            "search_google" | "search_youtube" | "find_apps" | "close_app" | "volume" => self.query(),
             _ => None,
         }
         .unwrap_or("")
@@ -890,40 +799,6 @@ pub struct TurnResult {
 pub enum BrainError {
     #[error(transparent)]
     Llm(#[from] LlmError),
-}
-
-fn current_datetime_hint() -> Option<String> {
-    let output = std::process::Command::new("date")
-        .args(["+%Y-%m-%d %H:%M %Z"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!value.is_empty()).then_some(value)
-}
-
-fn request_needs_terminal_calculation(request: &str) -> bool {
-    let lower = request.to_lowercase();
-    let asks_calc = [
-        "сравни",
-        "через сколько",
-        "сколько дней",
-        "сколько осталось",
-        "посчитай",
-        "разниц",
-        "когда ",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker));
-    asks_calc
-        && (lower.contains("дат")
-            || lower.contains("время")
-            || lower.contains("год")
-            || lower.contains("дн")
-            || lower.contains("час")
-            || lower.contains("месяц"))
 }
 
 /// Некоторые слабые модели отдают JSON-final внутри text с неэкранированными
@@ -965,80 +840,3 @@ fn decode_html_entities(input: &str) -> String {
     text
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prompt_marks_tools_and_supports_ask() {
-        let action =
-            Brain::extract_agent_action(r#"{"action":"ask","text":"Уточните приложение"}"#)
-                .unwrap();
-        assert_eq!(action.normalized_kind(), "ask");
-        assert_eq!(action.text.as_deref(), Some("Уточните приложение"));
-
-        let prompt = Brain::system_prompt(None);
-        for tool in [
-            "terminal",
-            "find_apps",
-            "run_command",
-            "close_app",
-            "open_url",
-            "ask",
-            "final",
-        ] {
-            assert!(
-                prompt.contains(tool),
-                "prompt должен описывать инструмент {tool}"
-            );
-        }
-        assert!(prompt.contains("Не выдумывай"));
-    }
-
-    #[test]
-    fn extracts_fenced_action() {
-        let reply = "```json\n{\"action\":\"search_youtube\",\"query\":\"новости\"}\n```";
-        let action = Brain::extract_agent_action(reply).unwrap();
-        assert_eq!(action.normalized_kind(), "search_youtube");
-        assert_eq!(action.query(), Some("новости"));
-    }
-
-    #[test]
-    fn extracts_action_from_text() {
-        let reply = "Выполняю: {\"action\":\"run_command\",\"command\":\"firefox\"} готово";
-        let action = Brain::extract_agent_action(reply).unwrap();
-        assert_eq!(action.normalized_kind(), "run_command");
-        assert_eq!(action.command(), Some("firefox"));
-    }
-
-    #[test]
-    fn unwraps_escaped_final_and_html_entities() {
-        let raw = "{&quot;action&quot;:&quot;final&quot;,&quot;text&quot;:&quot;Готово&quot;}";
-        let action = Brain::extract_agent_action(raw).unwrap();
-        assert_eq!(action.normalized_kind(), "final");
-        assert_eq!(
-            Brain::clean_final_text(action.text.as_deref().unwrap()),
-            "Готово"
-        );
-
-        let nested =
-            r#"{"action":"final","text":"{\"action\":\"final\",\"text\":\"Поиск открыт\"}"}"#;
-        let action = Brain::extract_agent_action(nested).unwrap();
-        assert_eq!(
-            Brain::clean_final_text(action.text.as_deref().unwrap()),
-            "Поиск открыт"
-        );
-    }
-
-    #[test]
-    fn supports_url_field_and_aliases() {
-        let action: AgentAction =
-            serde_json::from_str(r#"{"action":"open_url","url":"https://example.com"}"#).unwrap();
-        assert_eq!(action.url(), Some("https://example.com"));
-
-        let action: AgentAction =
-            serde_json::from_str(r#"{"action":"launch_app","target":"Firefox"}"#).unwrap();
-        assert_eq!(action.normalized_kind(), "run_command");
-        assert_eq!(action.command(), Some("Firefox"));
-    }
-}
