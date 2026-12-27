@@ -86,7 +86,7 @@ impl LlmClient {
             "model": self.model,
             "messages": messages,
             "stream": false,
-            "temperature": 0.1,
+            "temperature": 0.3,
             "response_format": { "type": "json_object" },
             "chat_template_kwargs": { "enable_thinking": false },
         });
