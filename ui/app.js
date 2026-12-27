@@ -59,6 +59,50 @@ let statusPollTimer = null;
 let typingIndicator = null;
 let closeTimer = null;
 
+const LIST_CLOSED = {
+  height: "0px",
+  opacity: 0,
+  marginTop: "0px",
+  paddingTop: "0px",
+  paddingBottom: "0px",
+  borderTopWidth: "0px",
+  borderBottomWidth: "0px",
+};
+
+function listFrame(list) {
+  const style = getComputedStyle(list);
+  const frame = { height: `${list.getBoundingClientRect().height}px` };
+  for (const key of Object.keys(LIST_CLOSED)) {
+    if (key !== "height") {
+      frame[key] = style[key];
+    }
+  }
+  return frame;
+}
+
+// Плавное раскрытие и сворачивание, можно прервать повторным нажатием.
+function toggleList(list, open) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    list.hidden = !open;
+    return;
+  }
+  const from = list.hidden ? LIST_CLOSED : listFrame(list);
+  list.getAnimations().forEach((animation) => animation.cancel());
+  list.hidden = false;
+  const animation = list.animate([from, open ? listFrame(list) : LIST_CLOSED], {
+    duration: open ? 420 : 320,
+    easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    fill: "forwards",
+  });
+  animation.onfinish = () => {
+    list.hidden = !open;
+    animation.cancel();
+    if (open) {
+      list.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  };
+}
+
 function hasMessages() {
   return chat.querySelector(".message") !== null;
 }
@@ -481,7 +525,7 @@ function appendActionsSummary(actions) {
   toggle.addEventListener("click", () => {
     const expanded = toggle.getAttribute("aria-expanded") === "true";
     toggle.setAttribute("aria-expanded", String(!expanded));
-    list.hidden = expanded;
+    toggleList(list, !expanded);
   });
 
   chat.append(section);
