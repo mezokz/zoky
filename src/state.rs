@@ -16,7 +16,6 @@ use zoky_app::config::Settings;
 use zoky_app::core::ChatMessage;
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
-const MAX_AGENT_ITERATIONS: usize = 8;
 const MAX_CLARIFICATION_MESSAGES: usize = 6;
 
 #[derive(Debug, Clone)]
@@ -376,6 +375,24 @@ impl AppState {
             return Ok(self.close_request_result(&query, text, &apps, Vec::new()));
         }
 
+        // Перемотку разбирает код: маленькая модель путает знак и «next».
+        if history.is_empty()
+            && let Some(value) = detect_seek_request(text)
+        {
+            return Ok(match media_control(&value) {
+                Ok(summary) => TurnResult {
+                    reply: format!("{}.", summary.title),
+                    tokens_per_second: None,
+                    actions: vec![summary],
+                },
+                Err(error) => TurnResult {
+                    reply: format!("Не получилось: {error}"),
+                    tokens_per_second: None,
+                    actions: vec![ActionSummary::failed("media", value, error)],
+                },
+            });
+        }
+
         let context = (!history.is_empty())
             .then_some("Пользователь отвечает на твой вопрос. Выполни исходный запрос.");
 
@@ -394,13 +411,7 @@ impl AppState {
         };
 
         let result = brain
-            .handle_iterative(
-                text,
-                history,
-                context,
-                &mut execute_action,
-                MAX_AGENT_ITERATIONS,
-            )
+            .handle(text, history, context, &mut execute_action)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1271,13 +1282,9 @@ fn current_time() -> Result<ActionSummary, String> {
     Ok(ActionSummary::terminal(format!("Сейчас {now}"), now))
 }
 
-/// Значение: «30» — поставить, «+10»/«-10» — изменить, «mute»/«unmute».
+/// Значение: «30» — поставить, «+10»/«-10» — изменить.
 fn pactl_volume_args(value: &str) -> Result<[String; 2], String> {
     let value = value.trim().trim_end_matches('%');
-    if value == "mute" || value == "unmute" {
-        let flag = if value == "mute" { "1" } else { "0" };
-        return Ok(["set-sink-mute".to_owned(), flag.to_owned()]);
-    }
     let number: i32 = value
         .parse()
         .map_err(|_| format!("Непонятная громкость: «{value}»"))?;
@@ -1299,7 +1306,13 @@ fn set_volume(action: &AgentAction) -> Result<ActionSummary, String> {
     if !status.success() {
         return Err("pactl не смог изменить громкость.".to_owned());
     }
-    let title = format!("Громкость: {}", value.trim());
+    let title = match level.as_str() {
+        level => match level.split_at(1) {
+            ("+", amount) => format!("Громче на {amount}"),
+            ("-", amount) => format!("Тише на {amount}"),
+            _ => format!("Громкость {level}"),
+        },
+    };
     Ok(ActionSummary::terminal(title.clone(), title))
 }
 
@@ -1346,13 +1359,124 @@ fn playerctl_media_args(value: &str) -> Result<(Vec<String>, String), String> {
     ))
 }
 
+/// «промотай на 20 секунд» → «+20», «отмотай на минуту» → «-60».
+/// Без слова о направлении мотаем вперёд.
+fn detect_seek_request(text: &str) -> Option<String> {
+    let lower = text.to_lowercase().replace('ё', "е");
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |stem: &str| words.iter().any(|word| word.starts_with(stem));
+
+    // «трек назад», «предыдущее видео» — это переключение, а не перемотка.
+    let object = ["трек", "песн", "видео", "ролик"].iter().any(|s| has(s));
+    let other_task = ["найди", "открой", "поищи", "покажи"].iter().any(|s| has(s));
+    let seconds_given = has("секунд") || has("сек") || has("минут");
+    let big_number = words
+        .iter()
+        .filter_map(|word| word.parse().ok().or_else(|| number_word(word)))
+        .any(|number: u64| number > 1);
+    if object && !other_task && !seconds_given && !big_number && words.len() <= 6 {
+        if has("предыдущ") || has("прошл") || has("назад") {
+            return Some("previous".to_owned());
+        }
+        if has("следующ") || has("вперед") {
+            return Some("next".to_owned());
+        }
+    }
+
+    let seek_verb = ["промот", "перемот", "отмот", "мотни", "мотай"].iter().any(|s| has(s));
+    let direction = has("вперед") || has("назад");
+    let unit = has("секунд") || has("сек") || has("минут");
+    // Без глагола перемотки берём только короткое «назад на 10 секунд».
+    let back_verb = has("верни") || has("вернись");
+    if !seek_verb && !((direction || back_verb) && unit && words.len() <= 8) {
+        return None;
+    }
+
+    let mut total = 0u64;
+    let mut number = 0u64;
+    let mut found = false;
+    for word in &words {
+        if let Some(value) = word.parse().ok().or_else(|| number_word(word)) {
+            number = number.saturating_add(value);
+        } else if word.starts_with("минут") {
+            total = total.saturating_add(number.max(1).saturating_mul(60));
+            number = 0;
+            found = true;
+        } else if word.starts_with("сек") {
+            total = total.saturating_add(number);
+            found |= number > 0;
+            number = 0;
+        }
+    }
+    total = total.saturating_add(number);
+    found |= number > 0;
+    if !found {
+        if !(seek_verb && direction) {
+            return None;
+        }
+        total = 10;
+    }
+    let sign = if has("назад") || has("отмот") || back_verb {
+        '-'
+    } else {
+        '+'
+    };
+    Some(format!("{sign}{total}"))
+}
+
+/// Числа словами: распознавание речи не всегда пишет цифры.
+fn number_word(word: &str) -> Option<u64> {
+    Some(match word {
+        "одну" | "один" => 1,
+        "две" | "два" => 2,
+        "три" => 3,
+        "четыре" => 4,
+        "пять" => 5,
+        "шесть" => 6,
+        "семь" => 7,
+        "восемь" => 8,
+        "девять" => 9,
+        "десять" => 10,
+        "пятнадцать" => 15,
+        "двадцать" => 20,
+        "тридцать" => 30,
+        "сорок" => 40,
+        "пятьдесят" => 50,
+        "шестьдесят" => 60,
+        "девяносто" => 90,
+        _ => return None,
+    })
+}
+
+fn current_track() -> Option<String> {
+    let output = Command::new("playerctl")
+        .args(["metadata", "title"])
+        .output()
+        .ok()?;
+    let title = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !title.is_empty()).then_some(title)
+}
+
 fn set_media(action: &AgentAction) -> Result<ActionSummary, String> {
     let value = action.query().ok_or("Не указано действие с плеером.")?;
     media_control(value)
 }
 
 fn media_control(value: &str) -> Result<ActionSummary, String> {
-    let (args, title) = playerctl_media_args(value)?;
+    let (mut args, title) = playerctl_media_args(value)?;
+    // Некоторые плееры не понимают сдвиг «20-»: считаем новую позицию сами.
+    if let [command, offset] = args.as_mut_slice()
+        && command == "position"
+        && let Some(seconds) = offset.strip_suffix('-').and_then(|s| s.parse::<f64>().ok())
+        && let Ok(output) = Command::new("playerctl").arg("position").output()
+        && let Ok(now) = String::from_utf8_lossy(&output.stdout).trim().parse::<f64>()
+    {
+        *offset = format!("{:.0}", (now - seconds).max(0.0));
+    }
+    let title_before = (args[0] == "previous").then(current_track);
     let output = Command::new("playerctl")
         .args(&args)
         .output()
@@ -1370,6 +1494,13 @@ fn media_control(value: &str) -> Result<ActionSummary, String> {
                 .to_owned());
         }
         return Err("playerctl не смог управлять плеером.".to_owned());
+    }
+    // Многие плееры на первый «previous» лишь начинают трек заново.
+    if let Some(before) = title_before {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if before.is_some() && current_track() == before {
+            let _ = Command::new("playerctl").arg("previous").status();
+        }
     }
     Ok(ActionSummary::terminal(title.clone(), title))
 }
@@ -1452,6 +1583,9 @@ fn clause_starts_with_action(clause: &str) -> bool {
         "напиши",
         "отправь",
         "создай",
+        "промотай",
+        "перемотай",
+        "отмотай",
     ];
     VERBS.iter().any(|verb| lower.starts_with(verb))
 }
@@ -1662,7 +1796,23 @@ mod tests {
     fn builds_volume_arguments() {
         assert_eq!(pactl_volume_args("30").unwrap()[1], "30%");
         assert_eq!(pactl_volume_args("-10").unwrap()[1], "-10%");
-        assert_eq!(pactl_volume_args("mute").unwrap()[0], "set-sink-mute");
+        assert!(pactl_volume_args("mute").is_err());
+    }
+
+    #[test]
+    fn understands_seek_requests() {
+        let seek = |text| detect_seek_request(text);
+        assert_eq!(seek("промотай трек на 20 секунд").as_deref(), Some("+20"));
+        assert_eq!(seek("Промотай трек на 20 секунд вперёд.").as_deref(), Some("+20"));
+        assert_eq!(seek("назад на 10 секунд").as_deref(), Some("-10"));
+        assert_eq!(seek("отмотай на минуту").as_deref(), Some("-60"));
+        assert_eq!(seek("перемотай на двадцать пять").as_deref(), Some("+25"));
+        assert_eq!(seek("верни трек на 20 секунд назад").as_deref(), Some("-20"));
+        assert_eq!(seek("перемотай назад").as_deref(), Some("-10"));
+        assert_eq!(seek("следующий трек").as_deref(), Some("next"));
+        assert_eq!(seek("промотай трек назад").as_deref(), Some("previous"));
+        assert_eq!(seek("включи предыдущее видео").as_deref(), Some("previous"));
+        assert_eq!(seek("найди прошлое видео"), None);
     }
 
     #[test]

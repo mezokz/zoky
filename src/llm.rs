@@ -81,28 +81,27 @@ impl LlmClient {
         Ok(tokens)
     }
 
-    pub async fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
-        let body = json!({
+    pub async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        schema: &Value,
+    ) -> Result<String, LlmError> {
+        let mut body = json!({
             "model": self.model,
             "messages": messages,
             "stream": false,
-            "temperature": 0.3,
-            "response_format": { "type": "json_object" },
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "response_format": { "type": "json_object", "schema": schema },
             "chat_template_kwargs": { "enable_thinking": false },
         });
 
-        let response = self
-            .http
-            .post(&self.endpoint)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| LlmError::Transport(error.to_string()))?;
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|error| LlmError::Transport(error.to_string()))?;
+        let (mut status, mut text) = self.post(&body).await?;
+        // Шаблоны некоторых моделей не уживаются со схемой — тогда без неё.
+        if status.as_u16() == 400 {
+            body["response_format"] = json!({ "type": "json_object" });
+            (status, text) = self.post(&body).await?;
+        }
         if !status.is_success() {
             return Err(LlmError::Status {
                 status: status.as_u16(),
@@ -131,6 +130,22 @@ impl LlmClient {
             )));
         }
         Ok(content.to_owned())
+    }
+
+    async fn post(&self, body: &Value) -> Result<(reqwest::StatusCode, String), LlmError> {
+        let response = self
+            .http
+            .post(&self.endpoint)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| LlmError::Transport(error.to_string()))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| LlmError::Transport(error.to_string()))?;
+        Ok((status, text))
     }
 }
 

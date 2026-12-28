@@ -1,9 +1,85 @@
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::core::ChatMessage;
+use crate::core::{ChatMessage, Role};
 use crate::llm::{LlmClient, LlmError};
+
+const SYSTEM_PROMPT: &str = r#"Ты ZoKy, голосовой помощник на Linux. Выбери ОДНО действие и ответь одним JSON.
+
+open (target) - открыть приложение, сайт или папку
+close_app (query) - закрыть приложение
+search_google, search_youtube (query) - найти, включить что-то по названию
+volume (query) - громкость: "30", "+10", "-10"
+media (query) - только управление плеером: "pause", "play", "next", "previous", "+10", "-10" (секунды)
+time - время и дата
+terminal (command) - расчёты, файлы, процессы
+ask (text) - переспросить, если непонятно
+final (text) - разговор и всё остальное
+
+Если ни одно действие не подходит - final.
+
+"запусти яндекс музыку" -> {"action":"open","target":"яндекс музыка"}
+"включи на ютубе лофи" -> {"action":"search_youtube","query":"лофи"}
+"сделай музыку потише" -> {"action":"volume","query":"-10"}
+"выключи музыку" -> {"action":"media","query":"pause"}
+"промотай трек на 20 секунд" -> {"action":"media","query":"+20"}
+"трек назад" -> {"action":"media","query":"previous"}
+"назад на 30 секунд" -> {"action":"media","query":"-30"}
+"какую музыку ты любишь?" -> {"action":"final","text":"Люблю спокойную. А ты?"}
+"выключи звук" -> {"action":"final","text":"Это я пока не умею."}
+"#;
+
+const ACTIONS: &[&str] = &[
+    "open",
+    "close_app",
+    "search_google",
+    "search_youtube",
+    "volume",
+    "media",
+    "time",
+    "terminal",
+    "ask",
+    "final",
+];
+
+const NOT_UNDERSTOOD: &str = "Не понял, повтори, пожалуйста.";
+
+/// Основы слов, без которых действие media не выполняется.
+const MEDIA_WORDS: &[&str] = &[
+    "пауз", "плеер", "трек", "песн", "музык", "видео", "ролик", "фильм", "сери", "подкаст",
+    "играй", "воспроизв", "продолж", "останов", "стоп", "следующ", "предыдущ", "прошл",
+    "дальше", "переключ", "перемот", "мотни", "назад", "вперед", "вперёд", "секунд", "минут",
+];
+
+fn mentions_media(request: &str, history: &[ChatMessage]) -> bool {
+    history
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.as_str())
+        .chain([request])
+        .any(|text| {
+            let lower = text.to_lowercase();
+            MEDIA_WORDS.iter().any(|word| lower.contains(word))
+        })
+}
+
+/// Схема ответа: llama-server не даст модели придумать несуществующее действие.
+fn action_schema(actions: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": actions },
+            "target": { "type": "string" },
+            "query": { "type": "string" },
+            "command": { "type": "string" },
+            "text": { "type": "string" }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    })
+}
 
 pub struct Brain {
     client: LlmClient,
@@ -14,211 +90,135 @@ impl Brain {
         Self { client }
     }
 
-    /// Одиночный ответ модели без итераций (сохранён для обратной совместимости).
-    pub async fn handle(&self, request: &str) -> Result<TurnResult, BrainError> {
-        // История чата намеренно не передаётся: каждый запрос независим.
-        let mut messages = Vec::with_capacity(2);
-        messages.push(ChatMessage::system(Self::system_prompt(None)));
-        messages.push(ChatMessage::user(request));
-
-        let (reply, tokens_per_second) = self.complete_and_rate(&messages).await?;
-        Ok(TurnResult {
-            reply,
-            tokens_per_second,
-            actions: Vec::new(),
-        })
-    }
-
-    /// Итеративный агентный цикл: модель возвращает действие, бэкенд выполняет его,
-    /// результат подаётся обратно в модель, и так до получения финального ответа.
-    ///
-    /// `context` — необязательная подсказка от бэкенда (например, найденное
-    /// установленное приложение и его команда). Она добавляется в system-промпт.
-    pub async fn handle_iterative<F>(
+    /// Один запрос — не больше одного инструмента. Модель выбирает действие,
+    /// бэкенд выполняет его, и на этом всё: цикла нет, поэтому лишний второй
+    /// инструмент вызвать невозможно.
+    pub async fn handle<F>(
         &self,
         request: &str,
         history: &[ChatMessage],
         context: Option<&str>,
         mut execute_action: F,
-        max_iterations: usize,
     ) -> Result<TurnResult, BrainError>
     where
         F: FnMut(&AgentAction) -> Result<ActionSummary, String>,
     {
         // Обычно история пуста. Она передаётся только как короткий фрагмент
         // уточняющего диалога и очищается после разрешения неоднозначности.
-        let mut messages = Vec::with_capacity(3 + history.len());
+        let mut messages = Vec::with_capacity(2 + history.len());
         // System-сообщение всегда должно быть первым.
         messages.push(ChatMessage::system(Self::system_prompt(context)));
         messages.extend(history.iter().cloned());
         messages.push(ChatMessage::user(request));
 
-        let mut actions: Vec<ActionSummary> = Vec::new();
-        let mut tokens_per_second: Option<f64> = None;
-        let mut last_reply: Option<String> = None;
-        let mut last_signature: Option<String> = None;
-        let mut last_summary: Option<ActionSummary> = None;
-        let mut compound_nudges = 0usize;
+        let (raw, tokens_per_second) = self
+            .complete_and_rate(&messages, &action_schema(ACTIONS))
+            .await?;
+        let done = |reply: String, actions: Vec<ActionSummary>| -> Result<TurnResult, BrainError> {
+            Ok(TurnResult {
+                reply,
+                tokens_per_second,
+                actions,
+            })
+        };
 
-        for _ in 0..max_iterations {
-            let (reply, rate) = self.complete_and_rate(&messages).await?;
-            last_reply = Some(reply.clone());
-            tokens_per_second = rate;
+        // Ответ не является действием — воспринимаем как обычный текст.
+        let Ok(action) = Self::extract_agent_action(&raw) else {
+            return done(Self::clean_final_text(&raw), Vec::new());
+        };
+        let kind = action.normalized_kind();
 
-            let action = match Self::extract_agent_action(&reply) {
-                Ok(action) => action,
-                Err(_) => {
-                    // Ответ не является действием — воспринимаем как финальный текст.
-                    return Ok(TurnResult {
-                        reply: Self::clean_final_text(&reply),
-                        tokens_per_second,
-                        actions,
-                    });
-                }
-            };
-
-            let kind = action.normalized_kind();
-            // В историю кладём нормализованный JSON, а не markdown-обёртку модели.
-            messages.push(ChatMessage::assistant(
-                serde_json::to_string(&action).unwrap_or_else(|_| reply.clone()),
-            ));
-
-            if kind == "ask" {
-                let raw = action
+        if kind.is_empty() || kind == "final" || kind == "ask" {
+            let mut reply = Self::clean_final_text(
+                action
                     .text
                     .as_deref()
                     .or_else(|| action.query())
-                    .unwrap_or_default();
-                let question = Self::clean_final_text(raw);
-                if question.is_empty() {
-                    messages.push(ChatMessage::user(
-                        "В ask нужно передать короткий вопрос в поле text. Ответь только JSON."
-                            .to_owned(),
-                    ));
-                    continue;
-                }
-                let summary = ActionSummary::ask(question.clone());
-                actions.push(summary);
-                return Ok(TurnResult {
-                    reply: question,
-                    tokens_per_second,
-                    actions,
-                });
+                    .unwrap_or_default(),
+            );
+            if reply.is_empty() {
+                reply = NOT_UNDERSTOOD.to_owned();
             }
-
-            if kind == "final" {
-                // Слабая модель часто завершается после первого действия в
-                // составном запросе («открой X и поставь громкость 70»).
-                let completed = actions
-                    .iter()
-                    .filter(|item| {
-                        item.ok && !matches!(item.type_.as_str(), "find_apps" | "list_apps")
-                    })
-                    .count();
-                if compound_nudges < 2
-                    && completed < 2
-                    && Self::looks_like_compound_request(request)
-                {
-                    compound_nudges += 1;
-                    messages.push(ChatMessage::user(
-                        "Ты выполнил не все задачи из исходного запроса. \
-                         Выполни оставшиеся действия по порядку. \
-                         Не возвращай final, пока все задачи не выполнены. Ответь только JSON."
-                            .to_owned(),
-                    ));
-                    continue;
-                }
-                let mut reply = Self::clean_final_text(action.text.as_deref().unwrap_or_default());
-                // После неудачного поиска приложения не даём модели придумать
-                // вежливую «службу поддержки» вместо честного «не найдено».
-                if let Some(last) = actions.last()
-                    && !last.ok
-                    && last.type_ == "find_apps"
-                {
-                    reply = format!("Приложение «{}» не найдено.", last.title);
-                }
-                // Модель может переспросить обычным текстом, а не через ask.
-                // Если действий ещё не было, сохраняем такой вопрос как
-                // уточнение, чтобы следующий ответ попал в короткую историю.
-                if actions.is_empty() && Self::looks_like_clarifying_question(&reply) {
-                    let summary = ActionSummary::ask(reply.clone());
-                    actions.push(summary);
-                }
-                return Ok(TurnResult {
-                    reply,
-                    tokens_per_second,
-                    actions,
-                });
-            }
-
-            let signature = action.signature(&kind);
-            if last_signature.as_deref() == Some(signature.as_str()) {
-                // Небольшие локальные модели иногда повторяют действие вместо
-                // следующего шага. Даём одно явное исправление, но не выполняем
-                // действие повторно.
-                messages.push(ChatMessage::user(format!(
-                    "Действие {kind} уже выполнено. Не повторяй его. \
-                     Если задача выполнена — верни final с кратким ответом; \
-                     иначе верни следующее действие. Ответь только JSON."
-                )));
-                continue;
-            }
-
-            match execute_action(&action) {
-                Ok(summary) => {
-                    actions.push(summary.clone());
-                    if summary.type_ == "ask" {
-                        return Ok(TurnResult {
-                            reply: summary.title,
-                            tokens_per_second,
-                            actions,
-                        });
-                    }
-                    last_summary = Some(summary.clone());
-                    last_signature = Some(signature);
-                    messages.push(ChatMessage::user(Self::tool_result_text(&kind, &summary)));
-                }
-                Err(error) => {
-                    let title = action
-                        .command()
-                        .or_else(|| action.query())
-                        .or_else(|| action.url())
-                        .unwrap_or(&kind)
-                        .to_owned();
-                    let summary = ActionSummary::failed(
-                        kind.clone(),
-                        title,
-                        Self::public_error_detail(&error),
-                    );
-                    actions.push(summary.clone());
-                    last_summary = Some(summary);
-                    last_signature = Some(signature);
-                    messages.push(ChatMessage::user(format!(
-                        "Ошибка действия {kind}: {error}. \
-                         Исправь действие или верни final с кратким ответом. Ответь только JSON."
-                    )));
-                }
-            }
+            // Уточнение сохраняем, чтобы ответ пользователя попал в историю.
+            let asked = kind == "ask" || Self::looks_like_clarifying_question(&reply);
+            let actions = if asked {
+                vec![ActionSummary::ask(reply.clone())]
+            } else {
+                Vec::new()
+            };
+            return done(reply, actions);
         }
 
-        let reply = last_summary
-            .as_ref()
-            .map(Self::summary_fallback)
-            .or(last_reply)
-            .unwrap_or_default();
-        Ok(TurnResult {
-            reply,
-            tokens_per_second,
-            actions,
-        })
+        // Страховка от слабой модели: плеер трогаем, только если о нём просили.
+        if kind == "media" && !mentions_media(request, history) {
+            tracing::warn!(request, "модель выбрала media без просьбы о плеере");
+            return done(NOT_UNDERSTOOD.to_owned(), Vec::new());
+        }
+
+        match execute_action(&action) {
+            Ok(summary) => {
+                let reply = if kind == "terminal" {
+                    self.describe_output(request, &summary).await
+                } else if matches!(kind.as_str(), "time" | "volume" | "media") {
+                    format!("{}.", summary.title.trim_end_matches('.'))
+                } else {
+                    Self::summary_fallback(&summary)
+                };
+                done(reply, vec![summary])
+            }
+            Err(error) => {
+                let title = action
+                    .command()
+                    .or_else(|| action.query())
+                    .or_else(|| action.url())
+                    .unwrap_or(&kind)
+                    .to_owned();
+                let detail = Self::public_error_detail(&error);
+                let summary = ActionSummary::failed(kind.clone(), title, detail);
+                done(Self::summary_fallback(&summary), vec![summary])
+            }
+        }
+    }
+
+    /// Пересказывает вывод терминала. Схема разрешает только final, а ответ
+    /// не исполняется, так что второго инструмента здесь быть не может.
+    async fn describe_output(&self, request: &str, summary: &ActionSummary) -> String {
+        let output: String = summary
+            .detail
+            .as_deref()
+            .unwrap_or(&summary.title)
+            .chars()
+            .take(1400)
+            .collect();
+        let messages = [
+            ChatMessage::system(
+                "Коротко ответь по-русски на запрос по выводу команды. \
+                 JSON: {\"action\":\"final\",\"text\":\"...\"}"
+                    .to_owned(),
+            ),
+            ChatMessage::user(format!("Запрос: {request}\nВывод:\n{output}")),
+        ];
+        let text = match self.client.complete(&messages, &action_schema(&["final"])).await {
+            Ok(raw) => Self::extract_agent_action(&raw)
+                .ok()
+                .and_then(|action| action.text)
+                .map(|text| Self::clean_final_text(&text))
+                .unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(error = %error, "не удалось пересказать вывод команды");
+                String::new()
+            }
+        };
+        if text.is_empty() { output } else { text }
     }
 
     async fn complete_and_rate(
         &self,
         messages: &[ChatMessage],
+        schema: &Value,
     ) -> Result<(String, Option<f64>), LlmError> {
         let start = Instant::now();
-        let reply = self.client.complete(messages).await?;
+        let reply = self.client.complete(messages, schema).await?;
         let elapsed_secs = start.elapsed().as_secs_f64();
 
         let tokens_per_second = if elapsed_secs > 0.0 {
@@ -235,80 +235,9 @@ impl Brain {
         Ok((reply, tokens_per_second))
     }
 
-    /// Простая эвристика для составных просьб: два действия и связка «и/затем».
-    fn looks_like_compound_request(request: &str) -> bool {
-        let lower = request.to_lowercase();
-        let has_connector = [" и ", " затем ", " потом ", " после этого ", " также "]
-            .iter()
-            .any(|word| lower.contains(word));
-        if !has_connector {
-            return false;
-        }
-        let verbs = [
-            "открой",
-            "открыть",
-            "запусти",
-            "запустить",
-            "поставь",
-            "поставить",
-            "сделай",
-            "сделать",
-            "установи",
-            "включи",
-            "выключи",
-            "найди",
-            "найти",
-            "проверь",
-            "зайди",
-            "перейди",
-            "напиши",
-            "отправь",
-            "создай",
-        ];
-        verbs.iter().filter(|verb| lower.contains(**verb)).count() >= 2
-    }
-
     /// Компактный системный промпт для небольшой локальной модели.
     fn system_prompt(context: Option<&str>) -> String {
-        let mut prompt = r#"Ты ZoKy, голосовой помощник на Linux. Отвечай ровно одним JSON-объектом.
-Действия:
-open (target): открыть приложение, сайт или папку. Приложение это или сайт, программа решит сама.
-close_app (query): закрыть приложение.
-search_google, search_youtube (query): найти.
-time: узнать время и дату.
-volume (query): "30" поставить, "+10" громче, "-10" тише, "mute" выключить звук, "unmute" включить.
-media (query): "pause" пауза, "play" продолжить, "next" следующий трек, "previous" предыдущий трек, "+10" вперёд на 10 сек, "-10" назад на 10 сек.
-terminal (command): расчёты, файлы, процессы.
-ask (text): уточнить, если непонятно.
-final (text): ответить или завершить.
-Правила:
-- Одно сообщение — одно действие. Если задача выполнена, сразу верни final.
-- Музыка, видео и плеер — это media, а не volume и не close_app.
-- Запуск приложения — только open; после open не добавляй media.
-- «назад на N секунд» — media "-N", «вперёд на N секунд» — media "+N".
-Примеры:
-"зайди в папку проекты" -> {"action":"open","target":"папка проекты"}
-"найди папку загрузки и открой её" -> {"action":"open","target":"загрузки"}
-"открой проводник" -> {"action":"open","target":"проводник"}
-"открой файлы" -> {"action":"open","target":"файлы"}
-"открой пинтерест" -> {"action":"open","target":"пинтерест"}
-"вруби дискорд" -> {"action":"open","target":"дискорд"}
-"запусти яндекс музыку" -> {"action":"open","target":"яндекс музыка"}
-"хочу посмотреть котиков на ютубе" -> {"action":"search_youtube","query":"котики"}
-"сделай потише" -> {"action":"volume","query":"-10"}
-"громкость на тридцать" -> {"action":"volume","query":"30"}
-"прибавь на 30" -> {"action":"volume","query":"+30"}
-"выключи звук" -> {"action":"volume","query":"mute"}
-"включи музыку" -> {"action":"media","query":"play"}
-"выключи музыку" -> {"action":"media","query":"pause"}
-"назад на 10 секунд" -> {"action":"media","query":"-10"}
-"следующий трек" -> {"action":"media","query":"next"}
-"предыдущий трек" -> {"action":"media","query":"previous"}
-"который час" -> {"action":"time"}
-"как дела?" -> {"action":"final","text":"Отлично! Чем помочь?"}
-Не выдумывай результаты. Сделав всё, верни final одним коротким предложением.
-"#
-        .to_owned();
+        let mut prompt = SYSTEM_PROMPT.to_owned();
         if let Some(context) = context {
             prompt.push_str(context);
         }
@@ -504,17 +433,6 @@ final (text): ответить или завершить.
         } else {
             format!("{text}.")
         }
-    }
-
-    fn tool_result_text(kind: &str, summary: &ActionSummary) -> String {
-        let detail: String = summary
-            .detail
-            .as_deref()
-            .unwrap_or(&summary.title)
-            .chars()
-            .take(1400)
-            .collect();
-        format!("Результат {kind}: {detail}\nДальше: следующее действие или final. Только JSON.")
     }
 
     fn summary_fallback(summary: &ActionSummary) -> String {
@@ -787,18 +705,6 @@ impl AgentAction {
             .or(self.text.as_deref())
     }
 
-    pub fn signature(&self, kind: &str) -> String {
-        let value = match kind {
-            "terminal" => self.command(),
-            "open" => self.target(),
-            "search_google" | "search_youtube" | "find_apps" | "close_app" | "volume" | "media" => self.query(),
-            _ => None,
-        }
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-        format!("{kind}:{value}")
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -853,3 +759,15 @@ fn decode_html_entities(input: &str) -> String {
     text
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_needs_a_player_word() {
+        assert!(mentions_media("поставь на паузу", &[]));
+        assert!(mentions_media("назад на 10 секунд", &[]));
+        assert!(!mentions_media("выключи свет", &[]));
+        assert!(!mentions_media("открой дискорд", &[]));
+    }
+}
