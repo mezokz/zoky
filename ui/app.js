@@ -12,9 +12,14 @@ const setupError = document.getElementById("setup-error");
 const empty = document.getElementById("empty");
 
 const llamaServerState = document.getElementById("llama-server-state");
-const checkLlamaButton = document.getElementById("check-llama");
-const setupPickButton = document.getElementById("setup-pick");
-const setupSettingsButton = document.getElementById("setup-settings");
+const setupTitle = document.getElementById("setup-title");
+const setupLead = document.getElementById("setup-lead");
+const setupDetail = document.getElementById("setup-detail");
+const setupInstallButton = document.getElementById("setup-install");
+const setupCancelButton = document.getElementById("setup-cancel");
+const loadingTitle = document.getElementById("loading-title");
+const loadingDetail = document.getElementById("loading-detail");
+const installCancelButton = document.getElementById("install-cancel");
 const retryButton = document.getElementById("retry-llm");
 const errorSettingsButton = document.getElementById("error-settings");
 
@@ -35,21 +40,69 @@ const modelErrorText = document.getElementById("model-error-text");
 const bannerRetry = document.getElementById("banner-retry");
 const modelPathInput = document.getElementById("model-path");
 const modelBrowseButton = document.getElementById("model-browse");
+const updateAppButton = document.getElementById("update-app");
 const gpuLayersInput = document.getElementById("gpu-layers");
 const contextSizeInput = document.getElementById("context-size");
+const fileManagerInput = document.getElementById("file-manager");
 
 const statusElement = document.getElementById("status");
 const statusText = document.getElementById("status-text");
 const statusRate = document.getElementById("status-rate");
 const typingTemplate = document.getElementById("typing-template");
+const actionsTemplate = document.getElementById("actions-template");
 
 let statusKind = "not_configured";
-let statusMessage = "Модель не настроена";
+let statusMessage = "Модель не установлена";
 let statusDetail = "";
+let setupDismissed = false;
 let busy = false;
 let statusPollTimer = null;
 let typingIndicator = null;
 let closeTimer = null;
+
+const LIST_CLOSED = {
+  height: "0px",
+  opacity: 0,
+  marginTop: "0px",
+  paddingTop: "0px",
+  paddingBottom: "0px",
+  borderTopWidth: "0px",
+  borderBottomWidth: "0px",
+};
+
+function listFrame(list) {
+  const style = getComputedStyle(list);
+  const frame = { height: `${list.getBoundingClientRect().height}px` };
+  for (const key of Object.keys(LIST_CLOSED)) {
+    if (key !== "height") {
+      frame[key] = style[key];
+    }
+  }
+  return frame;
+}
+
+// Плавное раскрытие и сворачивание, можно прервать повторным нажатием.
+function toggleList(list, open) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    list.hidden = !open;
+    return;
+  }
+  const from = list.hidden ? LIST_CLOSED : listFrame(list);
+  list.getAnimations().forEach((animation) => animation.cancel());
+  list.hidden = false;
+  const animation = list.animate([from, open ? listFrame(list) : LIST_CLOSED], {
+    duration: open ? 420 : 320,
+    easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    fill: "forwards",
+  });
+  animation.onfinish = () => {
+    list.hidden = !open;
+    animation.cancel();
+    if (open) {
+      list.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  };
+}
 
 function hasMessages() {
   return chat.querySelector(".message") !== null;
@@ -57,17 +110,40 @@ function hasMessages() {
 
 function updateChatState() {
   const messages = hasMessages();
+  const needsModel = statusKind === "not_configured" || statusKind === "model_missing";
+  const modelBusy = statusKind === "starting" || statusKind === "installing";
+  const showSetup = needsModel && !messages && !setupDismissed;
+  const showDismissed = needsModel && !messages && setupDismissed;
   const centered = !messages && statusKind !== "ready";
 
   chat.classList.toggle("chat--centered", centered);
-  setup.hidden = !(statusKind === "not_configured" && !messages);
-  loading.hidden = !(statusKind === "starting" && !messages);
+  setup.hidden = !showSetup;
+  loading.hidden = !(modelBusy && !messages);
   errorState.hidden = !(statusKind === "error" && !messages);
-  empty.hidden = !(statusKind === "ready" && !messages);
-  modelError.hidden = !(statusKind === "error" && messages);
+  empty.hidden = !((statusKind === "ready" || showDismissed) && !messages);
+  modelError.hidden = !((statusKind === "error" || needsModel) && messages);
   modelErrorText.textContent = statusDetail
     ? `${statusMessage}: ${statusDetail}`
     : statusMessage;
+
+  if (statusKind === "installing") {
+    loadingTitle.textContent = "Установка модели";
+    loadingDetail.textContent = statusDetail || "Скачиваю модель…";
+  } else if (statusKind === "starting") {
+    loadingTitle.textContent = "Запускаю модель";
+    loadingDetail.textContent = "Это может занять немного времени.";
+  }
+  installCancelButton.hidden = statusKind !== "installing";
+
+  if (showDismissed) {
+    empty.querySelector(".empty__title").textContent = "Модель не настроена";
+    empty.querySelector(".empty__hint").textContent =
+      "Откройте настройки, чтобы выбрать файл модели.";
+  } else if (statusKind === "ready") {
+    empty.querySelector(".empty__title").textContent = "О чём поговорим?";
+    empty.querySelector(".empty__hint").textContent =
+      "Голосовой помощник на локальной модели";
+  }
 }
 
 function updateSendButton() {
@@ -96,6 +172,24 @@ function applyStatus(status) {
     statusRate.textContent = "";
   }
   errorDetail.textContent = statusDetail;
+
+  if (statusKind === "model_missing") {
+    setupTitle.textContent = "Файл модели не найден";
+    setupLead.textContent =
+      "Установите стандартную модель или отмените и выберите другой файл в настройках.";
+    setupDetail.textContent = statusDetail;
+    setupDetail.hidden = !statusDetail;
+  } else if (statusKind === "not_configured") {
+    setupTitle.textContent = "Модель не установлена";
+    setupLead.textContent =
+      "Установите стандартную модель или отмените и выберите свой файл в настройках.";
+    setupDetail.textContent = statusDetail;
+    setupDetail.hidden = !statusDetail;
+  }
+  if (statusKind === "ready") {
+    setupDismissed = false;
+  }
+
   updateSendButton();
   updateChatState();
   if (
@@ -112,17 +206,18 @@ function scheduleStatusPoll() {
   if (statusPollTimer !== null) {
     return;
   }
+  const delay = statusKind === "installing" ? 500 : 1000;
   statusPollTimer = window.setTimeout(async () => {
     statusPollTimer = null;
     await refreshStatus();
-  }, 1000);
+  }, delay);
 }
 
 async function refreshStatus() {
   try {
     const status = await invoke("llm_status");
     applyStatus(status);
-    if (status.kind === "starting") {
+    if (status.kind === "starting" || status.kind === "installing") {
       scheduleStatusPoll();
     }
   } catch (error) {
@@ -252,6 +347,7 @@ function fillSettings(view) {
   modelPathInput.value = settings.local.model_path;
   gpuLayersInput.value = settings.local.gpu_layers;
   contextSizeInput.value = settings.local.context_size;
+  fileManagerInput.value = settings.file_manager || "";
   renderSettingsError(view.settings_error);
 }
 
@@ -273,6 +369,21 @@ async function openSettings() {
   if (!settingsDialog.open) {
     settingsDialog.showModal();
     settingsDialog.focus({ preventScroll: true });
+  }
+}
+
+async function updateApp() {
+  updateAppButton.disabled = true;
+  try {
+    formStatus.textContent = "Скачиваю обновление…";
+    await invoke("update_from_github");
+    formStatus.textContent = "Собираю и устанавливаю…";
+    await invoke("install_binary");
+    formStatus.textContent = "Готово: установлено в ~/.local/bin/zoky";
+  } catch (error) {
+    formStatus.textContent = String(error);
+  } finally {
+    updateAppButton.disabled = false;
   }
 }
 
@@ -330,6 +441,114 @@ function removeTyping() {
   }
 }
 
+const ACTION_META = {
+  app: { label: "Запуск приложения", icon: "▶" },
+  run_command: { label: "Запуск приложения", icon: "▶" },
+  close_app: { label: "Закрытие приложения", icon: "■" },
+  find_apps: { label: "Поиск приложения", icon: "⌕" },
+  terminal: { label: "Терминал", icon: ">_" },
+  open_path: { label: "Открыть путь", icon: "↗" },
+  open_url: { label: "Открыть ссылку", icon: "↗" },
+  list_apps: { label: "Приложения", icon: "☰" },
+  search: { label: "Поиск в сети", icon: "⌕" },
+  search_google: { label: "Google", icon: "⌕" },
+  search_youtube: { label: "YouTube", icon: "⌕" },
+  ask: { label: "Уточнение", icon: "?" },
+  final: { label: "Ответ", icon: "✓" },
+};
+
+function actionMeta(action) {
+  const type = action && typeof action === "object" ? String(action.type ?? "") : "";
+  return ACTION_META[type] ?? { label: type || "Действие", icon: "•" };
+}
+
+function actionCategory(action) {
+  return actionMeta(action).label;
+}
+
+function actionTitle(action) {
+  if (action && typeof action === "object" && action.title) {
+    return String(action.title);
+  }
+  return "";
+}
+
+function actionDetail(action) {
+  if (!action || typeof action !== "object" || !action.detail) {
+    return "";
+  }
+  let detail = String(action.detail);
+  if (action.type === "terminal") {
+    detail = detail
+      .replace(/^stdout:\n/, "")
+      .replace(/\nstderr:\n/g, "\n\nstderr:\n")
+      .trim();
+  }
+  return detail;
+}
+
+function appendActionsSummary(actions) {
+  const fragment = actionsTemplate.content.cloneNode(true);
+  const section = fragment.querySelector(".actions-summary");
+  const toggle = section.querySelector(".actions-summary__toggle");
+  const count = section.querySelector(".actions-summary__count");
+  const list = section.querySelector(".actions-summary__list");
+  const templateItem = list.querySelector("[data-action-template]");
+
+  count.textContent = String(actions.length);
+
+  actions.forEach((action) => {
+    const item = templateItem.cloneNode(true);
+    item.removeAttribute("data-action-template");
+    item.hidden = false;
+    item.dataset.kind = action && action.type ? String(action.type) : "unknown";
+
+    const icon = item.querySelector(".actions-summary__icon");
+    const chip = item.querySelector(".actions-summary__chip");
+    const status = item.querySelector(".actions-summary__status");
+    const title = item.querySelector(".actions-summary__title");
+    const detail = item.querySelector(".actions-summary__detail");
+    const meta = actionMeta(action);
+
+    icon.textContent = meta.icon;
+    chip.textContent = meta.label;
+
+    if (action && action.ok === false) {
+      item.classList.add("is-error");
+      status.textContent = "ошибка";
+      status.hidden = false;
+    } else if (action && action.needs_choice) {
+      item.classList.add("needs-choice");
+      status.textContent = "нужно уточнить";
+      status.hidden = false;
+    }
+
+    const titleText = actionTitle(action) || actionDetail(action);
+    title.textContent = titleText;
+    if (action && (action.type === "terminal" || action.type === "run_command")) {
+      title.classList.add("actions-summary__title--code");
+    }
+
+    const detailText = actionDetail(action);
+    if (detailText && detailText !== titleText) {
+      detail.textContent = detailText;
+      detail.hidden = false;
+    }
+
+    list.append(item);
+  });
+
+  toggle.addEventListener("click", () => {
+    const expanded = toggle.getAttribute("aria-expanded") === "true";
+    toggle.setAttribute("aria-expanded", String(!expanded));
+    toggleList(list, !expanded);
+  });
+
+  chat.append(section);
+  updateChatState();
+  chat.scrollTop = chat.scrollHeight;
+}
+
 async function sendMessage() {
   const text = messageInput.value.trim();
   if (!text || busy) {
@@ -345,6 +564,9 @@ async function sendMessage() {
     const result = await invoke("send_message", { text });
     removeTyping();
     appendMessage("assistant", result.reply);
+    if (Array.isArray(result.actions) && result.actions.length > 0) {
+      appendActionsSummary(result.actions);
+    }
     await refreshStatus();
   } catch (error) {
     removeTyping();
@@ -367,6 +589,7 @@ async function saveSettings(event) {
   formStatus.textContent = "Сохранение…";
 
   const settings = {
+    file_manager: fileManagerInput.value.trim(),
     local: {
       model_path: modelPathInput.value.trim(),
       gpu_layers: toInteger(gpuLayersInput.value),
@@ -377,6 +600,7 @@ async function saveSettings(event) {
   try {
     const view = await invoke("save_settings", { settings });
     fillSettings(view);
+    setupDismissed = false;
     await refreshStatus();
     closeSettings();
   } catch (error) {
@@ -422,24 +646,35 @@ function showSetupError(message) {
   setupError.textContent = message ?? "";
 }
 
-async function chooseModelFromSetup() {
+async function installDefaultModel() {
   showSetupError("");
-  setupPickButton.disabled = true;
+  setupInstallButton.disabled = true;
+  setupDismissed = false;
 
   try {
-    const path = await pickModelFile();
-    if (!path) {
-      return;
-    }
-    const view = await invoke("get_settings");
-    view.settings.local.model_path = path;
-    const saved = await invoke("save_settings", { settings: view.settings });
-    fillSettings(saved);
+    await invoke("install_default_model");
     await refreshStatus();
   } catch (error) {
     showSetupError(String(error));
   } finally {
-    setupPickButton.disabled = false;
+    setupInstallButton.disabled = false;
+  }
+}
+
+function dismissSetup() {
+  setupDismissed = true;
+  updateChatState();
+}
+
+async function cancelModelInstall() {
+  installCancelButton.disabled = true;
+  try {
+    await invoke("cancel_model_install");
+    await refreshStatus();
+  } catch (error) {
+    showSetupError(String(error));
+  } finally {
+    installCancelButton.disabled = false;
   }
 }
 
@@ -455,20 +690,17 @@ async function browseModel() {
 }
 
 async function checkLlamaServer() {
-  checkLlamaButton.disabled = true;
-  llamaServerState.textContent = "Проверяю…";
+  llamaServerState.textContent = "Проверяю llama-server…";
 
   try {
     const available = await invoke("check_llama_server");
     llamaServerState.textContent = available
       ? "llama-server найден"
-      : "llama-server не найден";
+      : "llama-server не найден — он будет установлен автоматически при запуске";
     llamaServerState.dataset.ok = String(available);
   } catch (error) {
     llamaServerState.textContent = `Не удалось проверить llama-server: ${String(error)}`;
     llamaServerState.dataset.ok = "false";
-  } finally {
-    checkLlamaButton.disabled = false;
   }
 }
 
@@ -536,14 +768,12 @@ async function init() {
   });
   messageInput.addEventListener("input", updateSendButton);
 
-  setupPickButton.addEventListener("click", () => {
-    void chooseModelFromSetup();
+  setupInstallButton.addEventListener("click", () => {
+    void installDefaultModel();
   });
-  setupSettingsButton.addEventListener("click", () => {
-    void openSettings();
-  });
-  checkLlamaButton.addEventListener("click", () => {
-    void checkLlamaServer();
+  setupCancelButton.addEventListener("click", dismissSetup);
+  installCancelButton.addEventListener("click", () => {
+    void cancelModelInstall();
   });
   retryButton.addEventListener("click", () => {
     void retryLlm();
@@ -556,6 +786,9 @@ async function init() {
   });
   modelBrowseButton.addEventListener("click", () => {
     void browseModel();
+  });
+  updateAppButton.addEventListener("click", () => {
+    void updateApp();
   });
 
   updateChatState();

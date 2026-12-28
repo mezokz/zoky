@@ -1,9 +1,85 @@
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::core::ChatMessage;
+use crate::core::{ChatMessage, Role};
 use crate::llm::{LlmClient, LlmError};
+
+const SYSTEM_PROMPT: &str = r#"Ты ZoKy, голосовой помощник на Linux. Выбери ОДНО действие и ответь одним JSON.
+
+open (target) - открыть приложение, сайт или папку
+close_app (query) - закрыть приложение
+search_google, search_youtube (query) - найти, включить что-то по названию
+volume (query) - громкость: "30", "+10", "-10"
+media (query) - только управление плеером: "pause", "play", "next", "previous", "+10", "-10" (секунды)
+time - время и дата
+terminal (command) - расчёты, файлы, процессы
+ask (text) - переспросить, если непонятно
+final (text) - разговор и всё остальное
+
+Если ни одно действие не подходит - final.
+
+"запусти яндекс музыку" -> {"action":"open","target":"яндекс музыка"}
+"включи на ютубе лофи" -> {"action":"search_youtube","query":"лофи"}
+"сделай музыку потише" -> {"action":"volume","query":"-10"}
+"выключи музыку" -> {"action":"media","query":"pause"}
+"промотай трек на 20 секунд" -> {"action":"media","query":"+20"}
+"трек назад" -> {"action":"media","query":"previous"}
+"назад на 30 секунд" -> {"action":"media","query":"-30"}
+"какую музыку ты любишь?" -> {"action":"final","text":"Люблю спокойную. А ты?"}
+"выключи звук" -> {"action":"final","text":"Это я пока не умею."}
+"#;
+
+const ACTIONS: &[&str] = &[
+    "open",
+    "close_app",
+    "search_google",
+    "search_youtube",
+    "volume",
+    "media",
+    "time",
+    "terminal",
+    "ask",
+    "final",
+];
+
+const NOT_UNDERSTOOD: &str = "Не понял, повтори, пожалуйста.";
+
+/// Основы слов, без которых действие media не выполняется.
+const MEDIA_WORDS: &[&str] = &[
+    "пауз", "плеер", "трек", "песн", "музык", "видео", "ролик", "фильм", "сери", "подкаст",
+    "играй", "воспроизв", "продолж", "останов", "стоп", "следующ", "предыдущ", "прошл",
+    "дальше", "переключ", "перемот", "мотни", "назад", "вперед", "вперёд", "секунд", "минут",
+];
+
+fn mentions_media(request: &str, history: &[ChatMessage]) -> bool {
+    history
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.as_str())
+        .chain([request])
+        .any(|text| {
+            let lower = text.to_lowercase();
+            MEDIA_WORDS.iter().any(|word| lower.contains(word))
+        })
+}
+
+/// Схема ответа: llama-server не даст модели придумать несуществующее действие.
+fn action_schema(actions: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": actions },
+            "target": { "type": "string" },
+            "query": { "type": "string" },
+            "command": { "type": "string" },
+            "text": { "type": "string" }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    })
+}
 
 pub struct Brain {
     client: LlmClient,
@@ -14,29 +90,135 @@ impl Brain {
         Self { client }
     }
 
-    pub async fn handle(
+    /// Один запрос — не больше одного инструмента. Модель выбирает действие,
+    /// бэкенд выполняет его, и на этом всё: цикла нет, поэтому лишний второй
+    /// инструмент вызвать невозможно.
+    pub async fn handle<F>(
         &self,
         request: &str,
         history: &[ChatMessage],
-    ) -> Result<TurnResult, BrainError> {
-        let (reply, tokens_per_second) = self.conversation_reply(request, history).await?;
-        Ok(TurnResult {
-            reply,
-            tokens_per_second,
-        })
-    }
-
-    async fn conversation_reply(
-        &self,
-        request: &str,
-        history: &[ChatMessage],
-    ) -> Result<(String, Option<f64>), LlmError> {
-        let mut messages = Vec::with_capacity(history.len() + 1);
-        messages.extend_from_slice(history);
+        context: Option<&str>,
+        mut execute_action: F,
+    ) -> Result<TurnResult, BrainError>
+    where
+        F: FnMut(&AgentAction) -> Result<ActionSummary, String>,
+    {
+        // Обычно история пуста. Она передаётся только как короткий фрагмент
+        // уточняющего диалога и очищается после разрешения неоднозначности.
+        let mut messages = Vec::with_capacity(2 + history.len());
+        // System-сообщение всегда должно быть первым.
+        messages.push(ChatMessage::system(Self::system_prompt(context)));
+        messages.extend(history.iter().cloned());
         messages.push(ChatMessage::user(request));
 
+        let (raw, tokens_per_second) = self
+            .complete_and_rate(&messages, &action_schema(ACTIONS))
+            .await?;
+        let done = |reply: String, actions: Vec<ActionSummary>| -> Result<TurnResult, BrainError> {
+            Ok(TurnResult {
+                reply,
+                tokens_per_second,
+                actions,
+            })
+        };
+
+        // Ответ не является действием — воспринимаем как обычный текст.
+        let Ok(action) = Self::extract_agent_action(&raw) else {
+            return done(Self::clean_final_text(&raw), Vec::new());
+        };
+        let kind = action.normalized_kind();
+
+        if kind.is_empty() || kind == "final" || kind == "ask" {
+            let mut reply = Self::clean_final_text(
+                action
+                    .text
+                    .as_deref()
+                    .or_else(|| action.query())
+                    .unwrap_or_default(),
+            );
+            if reply.is_empty() {
+                reply = NOT_UNDERSTOOD.to_owned();
+            }
+            // Уточнение сохраняем, чтобы ответ пользователя попал в историю.
+            let asked = kind == "ask" || Self::looks_like_clarifying_question(&reply);
+            let actions = if asked {
+                vec![ActionSummary::ask(reply.clone())]
+            } else {
+                Vec::new()
+            };
+            return done(reply, actions);
+        }
+
+        // Страховка от слабой модели: плеер трогаем, только если о нём просили.
+        if kind == "media" && !mentions_media(request, history) {
+            tracing::warn!(request, "модель выбрала media без просьбы о плеере");
+            return done(NOT_UNDERSTOOD.to_owned(), Vec::new());
+        }
+
+        match execute_action(&action) {
+            Ok(summary) => {
+                let reply = if kind == "terminal" {
+                    self.describe_output(request, &summary).await
+                } else if matches!(kind.as_str(), "time" | "volume" | "media") {
+                    format!("{}.", summary.title.trim_end_matches('.'))
+                } else {
+                    Self::summary_fallback(&summary)
+                };
+                done(reply, vec![summary])
+            }
+            Err(error) => {
+                let title = action
+                    .command()
+                    .or_else(|| action.query())
+                    .or_else(|| action.url())
+                    .unwrap_or(&kind)
+                    .to_owned();
+                let detail = Self::public_error_detail(&error);
+                let summary = ActionSummary::failed(kind.clone(), title, detail);
+                done(Self::summary_fallback(&summary), vec![summary])
+            }
+        }
+    }
+
+    /// Пересказывает вывод терминала. Схема разрешает только final, а ответ
+    /// не исполняется, так что второго инструмента здесь быть не может.
+    async fn describe_output(&self, request: &str, summary: &ActionSummary) -> String {
+        let output: String = summary
+            .detail
+            .as_deref()
+            .unwrap_or(&summary.title)
+            .chars()
+            .take(1400)
+            .collect();
+        let messages = [
+            ChatMessage::system(
+                "Коротко ответь по-русски на запрос по выводу команды. \
+                 JSON: {\"action\":\"final\",\"text\":\"...\"}"
+                    .to_owned(),
+            ),
+            ChatMessage::user(format!("Запрос: {request}\nВывод:\n{output}")),
+        ];
+        let text = match self.client.complete(&messages, &action_schema(&["final"])).await {
+            Ok(raw) => Self::extract_agent_action(&raw)
+                .ok()
+                .and_then(|action| action.text)
+                .map(|text| Self::clean_final_text(&text))
+                .unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(error = %error, "не удалось пересказать вывод команды");
+                String::new()
+            }
+        };
+        if text.is_empty() { output } else { text }
+    }
+
+    async fn complete_and_rate(
+        &self,
+        messages: &[ChatMessage],
+        schema: &Value,
+    ) -> Result<(String, Option<f64>), LlmError> {
         let start = Instant::now();
-        let reply = self.client.complete(&messages).await?;
+        let reply = self.client.complete(messages, schema).await?;
         let elapsed_secs = start.elapsed().as_secs_f64();
 
         let tokens_per_second = if elapsed_secs > 0.0 {
@@ -50,19 +232,542 @@ impl Brain {
         } else {
             None
         };
-
         Ok((reply, tokens_per_second))
     }
+
+    /// Компактный системный промпт для небольшой локальной модели.
+    fn system_prompt(context: Option<&str>) -> String {
+        let mut prompt = SYSTEM_PROMPT.to_owned();
+        if let Some(context) = context {
+            prompt.push_str(context);
+        }
+        prompt
+    }
+
+    fn looks_like_clarifying_question(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.ends_with('?') {
+            return true;
+        }
+        let lower = trimmed.to_lowercase();
+        [
+            "уточни",
+            "какой ",
+            "какое ",
+            "какая ",
+            "какие ",
+            "что именно",
+            "как именно",
+            "вы имели в виду",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    }
+
+    /// Извлекает AgentAction из ответа модели. Понимает чистый JSON,
+    /// ```json ... ```, JSON в тексте, HTML-сущности и двойную JSON-кодировку.
+    pub(crate) fn extract_agent_action(reply: &str) -> Result<AgentAction, serde_json::Error> {
+        let cleaned = decode_html_entities(reply.trim());
+        if let Ok(action) = Self::parse_action_value(&cleaned) {
+            return Ok(action);
+        }
+
+        for block in Self::code_blocks(&cleaned) {
+            if let Ok(action) = Self::parse_action_value(block.trim()) {
+                return Ok(action);
+            }
+        }
+
+        for object in Self::brace_objects(&cleaned) {
+            if let Ok(action) = Self::parse_action_value(object) {
+                return Ok(action);
+            }
+        }
+
+        serde_json::from_str::<AgentAction>(&cleaned)
+    }
+
+    fn parse_action_value(text: &str) -> Result<AgentAction, serde_json::Error> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        match value {
+            serde_json::Value::String(inner) => {
+                let inner = decode_html_entities(inner.trim());
+                let action = Self::parse_action_value(&inner)?;
+                Ok(action)
+            }
+            other => serde_json::from_value::<AgentAction>(other),
+        }
+    }
+
+    /// Модель иногда отдаёт HTML-сущности или заворачивает final-JSON внутрь text.
+    /// Возвращаем чистый текст для интерфейса.
+    fn clean_final_text(raw: &str) -> String {
+        let mut text = decode_html_entities(raw.trim());
+        for _ in 0..3 {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                break;
+            };
+            match value {
+                serde_json::Value::String(inner) => {
+                    text = decode_html_entities(inner.trim());
+                }
+                serde_json::Value::Object(_) => {
+                    let Ok(action) = serde_json::from_value::<AgentAction>(value) else {
+                        break;
+                    };
+                    if action.normalized_kind() != "final" {
+                        break;
+                    }
+                    match action.text {
+                        Some(inner) if !inner.trim().is_empty() => {
+                            text = decode_html_entities(inner.trim());
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let Some(unwrapped) = strip_malformed_final_wrapper(&text) {
+            text = decode_html_entities(unwrapped.trim());
+        }
+        let mut text = text.trim().to_owned();
+        for prefix in ["Конечный ответ:", "Ответ:", "Итог:"] {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                text = rest.trim().to_owned();
+            }
+        }
+        text
+    }
+
+    fn code_blocks(text: &str) -> Vec<&str> {
+        let mut blocks = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find("```") {
+            let after_open = &rest[open + 3..];
+            let content_start = after_open
+                .find('\n')
+                .map(|index| open + 3 + index + 1)
+                .unwrap_or(open + 3);
+            let from_content = &rest[content_start..];
+            let Some(close) = from_content.find("```") else {
+                break;
+            };
+            blocks.push(&from_content[..close]);
+            rest = &from_content[close + 3..];
+        }
+        blocks
+    }
+
+    /// Находит все сбалансированные объекты { ... } с учётом строк и экранирования.
+    fn brace_objects(text: &str) -> Vec<&str> {
+        let mut objects = Vec::new();
+        let mut start: Option<usize> = None;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+
+        for (i, ch) in text.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+
+            match ch {
+                '"' => in_string = true,
+                '{' => {
+                    if depth == 0 {
+                        start = Some(i);
+                    }
+                    depth += 1;
+                }
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some(s) = start.take()
+                    {
+                        objects.push(&text[s..i + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        objects
+    }
+
+    /// Оставляем пользователю только понятную часть ошибки, без внутренних
+    /// инструкций, адресованных модели.
+    fn public_error_detail(error: &str) -> String {
+        let mut text = error.trim();
+        for marker in [
+            " Не используй",
+            " Попробуй",
+            " Если это",
+            " Для запуска",
+            " Для shell",
+            " Вызови",
+            " Сначала",
+            " Посмотри",
+            " Не объединяй",
+        ] {
+            if let Some(index) = text.find(marker) {
+                text = &text[..index];
+            }
+        }
+        let text = text.trim().trim_end_matches('.');
+        if text.is_empty() {
+            "Действие не выполнено".to_owned()
+        } else {
+            format!("{text}.")
+        }
+    }
+
+    fn summary_fallback(summary: &ActionSummary) -> String {
+        if !summary.ok {
+            if summary.type_ == "find_apps" {
+                return format!("Приложение «{}» не найдено.", summary.title);
+            }
+            return format!(
+                "Не удалось выполнить действие: {}",
+                summary.detail.as_deref().unwrap_or(&summary.title)
+            );
+        }
+        match summary.type_.as_str() {
+            "ask" => summary.title.clone(),
+            "list_apps" => "Установленные приложения можно найти по названию.".to_owned(),
+            "find_apps" => "Не удалось выбрать приложение. Уточните название.".to_owned(),
+            "terminal" => "Команда выполнена.".to_owned(),
+            "run_command" | "app" => format!("Готово: {} запущено.", summary.title),
+            "close_app" => format!("Закрыто: {}.", summary.title),
+            "search_youtube" | "search_google" | "search" => {
+                format!("Открыл поиск: {}", summary.title)
+            }
+            "open_path" => format!("Открыл: {}", summary.title),
+            "open_url" => format!("Открыл ссылку: {}", summary.title),
+            _ => summary.title.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionSummary {
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub title: String,
+    pub ok: bool,
+    pub detail: Option<String>,
+    /// Инструмент нашёл варианты, но не уверен в выборе — нужен вопрос пользователю.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_choice: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl ActionSummary {
+    pub fn run_command(title: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            type_: "run_command".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail,
+            needs_choice: false,
+        }
+    }
+
+    pub fn terminal(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "terminal".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
+    pub fn search(
+        type_: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            type_: type_.into(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
+    pub fn open_path(path: impl Into<String>) -> Self {
+        Self {
+            type_: "open_path".to_owned(),
+            title: path.into(),
+            ok: true,
+            detail: None,
+            needs_choice: false,
+        }
+    }
+
+    pub fn open_url(url: impl Into<String>) -> Self {
+        Self {
+            type_: "open_url".to_owned(),
+            title: url.into(),
+            ok: true,
+            detail: None,
+            needs_choice: false,
+        }
+    }
+
+    pub fn list_apps(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "list_apps".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
+    pub fn find_apps(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "find_apps".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
+    pub fn find_apps_choices(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "find_apps".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: true,
+        }
+    }
+
+    pub fn close_app(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "close_app".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+
+    pub fn ask(text: impl Into<String>) -> Self {
+        Self {
+            type_: "ask".to_owned(),
+            title: text.into(),
+            ok: true,
+            detail: None,
+            needs_choice: false,
+        }
+    }
+
+    pub fn failed(
+        type_: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            type_: type_.into(),
+            title: title.into(),
+            ok: false,
+            detail: Some(detail.into()),
+            needs_choice: false,
+        }
+    }
+}
+
+/// Модель может прислать 30 вместо "30".
+fn string_or_number<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<serde_json::Value>::deserialize(input)? {
+        Some(serde_json::Value::String(text)) => Some(text),
+        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
+/// Действие, которое модель просит выполнить. Распознаётся из JSON-ответа модели.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AgentAction {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "string_or_number"
+    )]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl AgentAction {
+    /// Приводит названия действий к единому виду и поддерживает синонимы.
+    pub fn normalized_kind(&self) -> String {
+        let raw = self.action.trim().to_lowercase().replace(['-', ' '], "_");
+        if matches!(
+            raw.as_str(),
+            "open" | "open_app" | "open_url" | "open_path" | "run_command" | "launch_app" | "find_apps"
+        ) {
+            return "open".to_owned();
+        }
+        match raw.as_str() {
+            "terminal" | "run_terminal" | "shell" | "run_shell" | "bash" | "run_bash"
+            | "execute_terminal" | "exec_terminal" => "terminal".to_owned(),
+            "list"
+            | "apps"
+            | "get_apps"
+            | "installed_apps"
+            | "list_installed_apps"
+            | "list_apps" => "list_apps".to_owned(),
+            "youtube" | "search_yt" | "youtube_search" | "search_youtube" => {
+                "search_youtube".to_owned()
+            }
+            "google" | "search" | "search_web" | "web_search" | "google_search"
+            | "search_google" => "search_google".to_owned(),
+            "answer" | "final" | "финал" | "итог" | "ответ" | "готово" => {
+                "final".to_owned()
+            }
+            "ask" | "clarify" | "question" | "уточнить" | "уточнение" | "вопрос" => {
+                "ask".to_owned()
+            }
+            "терминал" | "консоль" => "terminal".to_owned(),
+            "close_app"
+            | "close_application"
+            | "quit_app"
+            | "stop_app"
+            | "kill_app"
+            | "закрыть_приложение"
+            | "закрой_приложение"
+            | "закрытие_приложения" => "close_app".to_owned(),
+            "поиск_google" | "гугл" => "search_google".to_owned(),
+            "поиск_youtube" | "ютуб" => "search_youtube".to_owned(),
+            _ => raw,
+        }
+    }
+
+    /// Что открыть: принимаем любое из полей, в которое модель это положила.
+    pub fn target(&self) -> Option<&str> {
+        [&self.target, &self.url, &self.path, &self.query, &self.command]
+            .into_iter()
+            .find_map(|value| value.as_deref())
+    }
+
+    pub fn command(&self) -> Option<&str> {
+        self.command.as_deref().or(self.target.as_deref())
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref().or(self.target.as_deref())
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path
+            .as_deref()
+            .or(self.target.as_deref())
+            .or(self.command.as_deref())
+    }
+
+    pub fn query(&self) -> Option<&str> {
+        self.query
+            .as_deref()
+            .or(self.target.as_deref())
+            .or(self.command.as_deref())
+            .or(self.text.as_deref())
+    }
+
 }
 
 #[derive(Debug, Serialize)]
 pub struct TurnResult {
     pub reply: String,
     pub tokens_per_second: Option<f64>,
+    pub actions: Vec<ActionSummary>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrainError {
     #[error(transparent)]
     Llm(#[from] LlmError),
+}
+
+/// Некоторые слабые модели отдают JSON-final внутри text с неэкранированными
+/// кавычками. Достаём текст, чтобы не показывать пользователю сырой JSON.
+fn strip_malformed_final_wrapper(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"action\"") || !trimmed.contains("\"text\"")
+    {
+        return None;
+    }
+    let (_, after_text) = trimmed.split_once("\"text\"")?;
+    let after_colon = after_text.trim_start().strip_prefix(':')?.trim_start();
+    let inner = after_colon.strip_prefix('"')?;
+    let end = inner.rfind("\"}")?;
+    let raw = inner[..end].trim_end_matches('"');
+    Some(raw.replace("\\\"", "\"").replace("\\n", "\n"))
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut text = input.to_owned();
+    // Повторяем, чтобы раскрыть и двойное экранирование вроде &amp;quot;.
+    for _ in 0..3 {
+        let next = text
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&#x22;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&");
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_needs_a_player_word() {
+        assert!(mentions_media("поставь на паузу", &[]));
+        assert!(mentions_media("назад на 10 секунд", &[]));
+        assert!(!mentions_media("выключи свет", &[]));
+        assert!(!mentions_media("открой дискорд", &[]));
+    }
 }

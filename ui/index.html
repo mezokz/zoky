@@ -83,63 +83,44 @@
         <main class="chat" id="chat" aria-live="polite">
           <section class="setup" id="setup" hidden aria-labelledby="setup-title">
             <p class="setup__kicker">Локальная модель</p>
-            <h2 id="setup-title">Начнём с модели</h2>
-            <p class="setup__lead">Для разговора нужны llama-server и .gguf.</p>
-
-            <ol class="steps">
-              <li class="steps__item">
-                <span class="steps__number" aria-hidden="true">1</span>
-                <div class="steps__body">
-                  <h3>llama.cpp</h3>
-                  <p>
-                    Установите llama.cpp, чтобы <code>llama-server</code> был в
-                    <code>PATH</code>.
-                  </p>
-                  <p class="steps__hint">Для GPU подойдёт сборка с Vulkan или CUDA.</p>
-                  <p class="steps__state" id="llama-server-state">Проверяю…</p>
-                  <button class="button button--quiet" id="check-llama" type="button">
-                    Проверить снова
-                  </button>
-                </div>
-              </li>
-              <li class="steps__item">
-                <span class="steps__number" aria-hidden="true">2</span>
-                <div class="steps__body">
-                  <h3>Модель .gguf</h3>
-                  <p>Скачайте модель в формате .gguf и выберите её файл.</p>
-                  <div class="setup__actions">
-                    <button class="button button--primary" id="setup-pick" type="button">
-                      Выбрать файл модели
-                    </button>
-                    <button class="button button--quiet" id="setup-settings" type="button">
-                      Настройки
-                    </button>
-                  </div>
-                </div>
-              </li>
-            </ol>
-
+            <h2 id="setup-title">Модель не установлена</h2>
+            <p class="setup__lead" id="setup-lead">
+              Установите стандартную модель или отмените и выберите свой файл
+              в настройках.
+            </p>
+            <p class="setup__detail" id="setup-detail" hidden></p>
+            <div class="setup__actions">
+              <button class="button button--primary" id="setup-install" type="button">
+                Установить модель
+              </button>
+              <button class="button button--quiet" id="setup-cancel" type="button">
+                Отменить
+              </button>
+            </div>
             <p class="setup__error" id="setup-error" hidden role="alert"></p>
             <p class="setup__hint">
-              Модели .gguf: <code>huggingface.co/models?library=gguf</code>
+              Стандартная модель скачается в <code>~/zoky/models</code>.
+              Другой файл можно выбрать в «Настройках».
             </p>
-            <p class="setup__hint">
-              Слои GPU и контекст можно изменить в «Настройках».
-            </p>
+            <p class="setup__state" id="llama-server-state">Проверяю llama-server…</p>
           </section>
 
           <section class="loading" id="loading" hidden>
-            <div>
-              <h2>Запускаю модель</h2>
-              <p>Это может занять немного времени.</p>
+            <div class="loading__body">
+              <h2 id="loading-title">Запускаю модель</h2>
+              <p id="loading-detail">Это может занять немного времени.</p>
             </div>
+            <button class="button button--quiet" id="install-cancel" type="button" hidden>
+              Отменить установку
+            </button>
           </section>
 
           <section class="error-state" id="error-state" hidden>
             <h2>Модель не запустилась</h2>
             <p class="error-state__detail" id="error-detail"></p>
             <p class="error-state__hint">
-              Проверьте llama-server в PATH и путь к файлу модели.
+              Для CPU поставьте «Слои на GPU» = 0. Для GPU нужна
+              Vulkan/CUDA-сборка llama-server.
             </p>
             <div class="error-state__actions">
               <button class="button button--primary" id="retry-llm" type="button">
@@ -259,11 +240,24 @@
               />
             </label>
           </div>
-          <p class="hint">Слои GPU: 0 — только CPU, 99 — все слои на GPU.</p>
-          <p class="hint">
-            Модели .gguf: <code>huggingface.co/models?library=gguf</code>
-          </p>
-          <p class="hint">Для запуска нужен llama-server в PATH.</p>
+          <label class="field">
+            <span class="field__label">Проводник</span>
+            <input
+              class="field__input"
+              id="file-manager"
+              type="text"
+              placeholder="dolphin, nautilus… пусто — системный"
+              spellcheck="false"
+            />
+          </label>
+        </section>
+        <section class="settings__section">
+          <h3>Обновление</h3>
+          <div class="settings__update">
+            <button class="button button--quiet" id="update-app" type="button">
+              Обновить
+            </button>
+          </div>
         </section>
 
         <p class="form-status" id="form-status" role="status"></p>
@@ -287,6 +281,28 @@
           <span></span>
         </span>
       </article>
+    </template>
+
+    <template id="actions-template">
+      <section class="actions-summary" aria-label="Инструменты агента">
+        <button class="actions-summary__toggle" type="button" aria-expanded="false">
+          <span class="actions-summary__label">Инструменты: <span class="actions-summary__count">0</span></span>
+          <span class="actions-summary__chevron" aria-hidden="true"></span>
+        </button>
+        <ul class="actions-summary__list" hidden>
+          <li class="actions-summary__item" data-action-template hidden>
+            <span class="actions-summary__icon" aria-hidden="true"></span>
+            <div class="actions-summary__body">
+              <div class="actions-summary__head">
+                <span class="actions-summary__chip"></span>
+                <span class="actions-summary__status" hidden></span>
+              </div>
+              <span class="actions-summary__title"></span>
+              <span class="actions-summary__detail" hidden></span>
+            </div>
+          </li>
+        </ul>
+      </section>
     </template>
 
     <script src="app.js" defer></script>

@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
+use std::env;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,22 +31,21 @@ impl LlamaServer {
             return Err(ServerError::ModelMissing(model_path.display().to_string()));
         }
 
+        let llama_server = find_llama_server().ok_or(ServerError::NotFound)?;
+
         if gpu_layers > 0 {
-            match gpu_offloading_available() {
-                Ok(false) => {
-                    return Err(ServerError::GpuUnavailable(gpu_layers));
-                }
+            match gpu_offloading_available(&llama_server) {
                 Ok(true) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "не удалось проверить GPU-устройства llama-server");
-                }
+                Ok(false) => return Err(ServerError::GpuUnavailable(gpu_layers)),
+                Err(error) => return Err(ServerError::GpuCheck(error)),
             }
         }
 
         let port = free_port().map_err(ServerError::Port)?;
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
 
-        let mut command = Command::new("llama-server");
+        let mut command = Command::new(&llama_server);
+        configure_library_path(&mut command, &llama_server);
         detach_child_on_parent_exit(&mut command);
         command
             .arg("--model")
@@ -209,8 +209,10 @@ fn free_port() -> Result<u16, String> {
 /// llama-server отдаёт слои на GPU только если `--list-devices` показывает
 /// хотя бы одно устройство. Иначе `gpu_layers > 0` гарантированно упадёт с
 /// `common_init_: failed to create context with model` ещё до запуска сервера.
-fn gpu_offloading_available() -> Result<bool, String> {
-    let output = Command::new("llama-server")
+fn gpu_offloading_available(llama_server: &Path) -> Result<bool, String> {
+    let mut command = Command::new(llama_server);
+    configure_library_path(&mut command, llama_server);
+    let output = command
         .arg("--list-devices")
         .output()
         .map_err(|error| error.to_string())?;
@@ -243,12 +245,58 @@ fn device_section_has_entries(text: &str) -> bool {
     false
 }
 
-pub fn llama_server_available() -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| is_executable(&dir.join("llama-server")))
+/// Ищет llama-server в переменной окружения, локальной установке приложения,
+/// рядом с бинарником и затем в PATH.
+pub fn find_llama_server() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("ZOKY_LLAMA_SERVER") {
+        let path = PathBuf::from(value);
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+
+    if let Ok(runtime_dir) = crate::config::runtime_dir() {
+        let path = runtime_dir.join("llama-server");
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+
+    if let Ok(executable) = env::current_exe()
+        && let Some(parent) = executable.parent()
+    {
+        let path = parent.join("llama-server");
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths)
+        .map(|dir| dir.join("llama-server"))
+        .find(|path| is_executable(path))
 }
+
+pub fn llama_server_available() -> bool {
+    find_llama_server().is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn configure_library_path(command: &mut Command, executable: &Path) {
+    let Some(dir) = executable.parent() else {
+        return;
+    };
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = env::var_os("LD_LIBRARY_PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    if let Ok(joined) = env::join_paths(paths) {
+        command.env("LD_LIBRARY_PATH", joined);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_library_path(_command: &mut Command, _executable: &Path) {}
 
 fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
@@ -307,9 +355,13 @@ pub enum ServerError {
     #[error("файл модели не найден: {0}")]
     ModelMissing(String),
     #[error(
-        "gpu_layers = {0} запрошен, но llama-server не видит GPU-устройств; установите gpu_layers = 0 в настройках модели"
+        "GPU недоступен: запрошено слоёв — {0}, но llama-server не нашёл ни одного GPU-устройства. Установите Vulkan/CUDA-сборку llama.cpp (или укажите её через ZOKY_LLAMA_SERVER), либо поставьте «Слои на GPU» = 0"
     )]
     GpuUnavailable(u32),
+    #[error(
+        "не удалось проверить GPU-устройства llama-server: {0}. Поставьте «Слои на GPU» = 0 или используйте Vulkan/CUDA-сборку llama.cpp"
+    )]
+    GpuCheck(String),
     #[error("llama-server не найден. Установите llama.cpp и добавьте llama-server в PATH")]
     NotFound,
     #[error("не удалось подобрать свободный порт: {0}")]
