@@ -384,6 +384,7 @@ impl AppState {
                 "open" => execute_open(action, &apps, &file_manager),
                 "time" => current_time(),
                 "volume" => set_volume(action),
+                "media" => set_media(action),
                 "terminal" => execute_terminal(action),
                 "close_app" => execute_close_app(action, &apps),
                 "search_google" => execute_search(action, "search_google", "Google"),
@@ -910,7 +911,33 @@ fn detect_close_app_request(text: &str) -> Option<String> {
     if !CLOSE_VERBS.iter().any(|verb| lower.contains(verb)) {
         return None;
     }
-    extract_close_target(text)
+    let target = extract_close_target(text)?;
+    let target_lower = target.to_lowercase();
+    // «Выключи музыку/звук» — это управление плеером или громкостью, а не
+    // закрытие приложения. Явные «закрой» и «выключи приложение» оставляем.
+    let audio_target = [
+        "музык",
+        "видео",
+        "плеер",
+        "звук",
+        "громкост",
+        "звучани",
+        "воспроизвед",
+        "трек",
+        "песн",
+        "фильм",
+        "плейлист",
+    ]
+    .iter()
+    .any(|word| target_lower.contains(word));
+    let explicit_app = lower.contains("приложение") || lower.contains("программ");
+    let explicit_close = ["закрой", "закрыть", "заверши", "завершить"]
+        .iter()
+        .any(|verb| lower.contains(verb));
+    if audio_target && !explicit_app && !explicit_close {
+        return None;
+    }
+    Some(target)
 }
 
 fn extract_close_target(text: &str) -> Option<String> {
@@ -1273,6 +1300,77 @@ fn set_volume(action: &AgentAction) -> Result<ActionSummary, String> {
         return Err("pactl не смог изменить громкость.".to_owned());
     }
     let title = format!("Громкость: {}", value.trim());
+    Ok(ActionSummary::terminal(title.clone(), title))
+}
+
+/// Значение: «pause» — пауза, «play»/«resume» — продолжить, «next»/«previous» —
+/// соседний трек, «+10»/«-10» — перемотка.
+fn playerctl_media_args(value: &str) -> Result<(Vec<String>, String), String> {
+    let value = value.trim().to_lowercase();
+    if value.contains("предыдущ") || value.contains("прошл") || value.contains("previous") {
+        return Ok((vec!["previous".to_owned()], "Предыдущий трек".to_owned()));
+    }
+    if value.contains("следующ") {
+        return Ok((vec!["next".to_owned()], "Следующий трек".to_owned()));
+    }
+    match value.as_str() {
+        "pause" | "пауза" => {
+            return Ok((vec!["pause".to_owned()], "Пауза".to_owned()));
+        }
+        "play" | "resume" | "продолжить" => {
+            return Ok((vec!["play".to_owned()], "Продолжаю воспроизведение".to_owned()));
+        }
+        "next" => {
+            return Ok((vec!["next".to_owned()], "Следующий трек".to_owned()));
+        }
+        "previous" => {
+            return Ok((vec!["previous".to_owned()], "Предыдущий трек".to_owned()));
+        }
+        _ => {}
+    }
+    let number: i64 = value
+        .trim_end_matches("секунд")
+        .trim_end_matches("сек")
+        .trim_end_matches('с')
+        .trim()
+        .parse()
+        .map_err(|_| format!("Непонятная перемотка: «{value}»"))?;
+    let (amount, sign, direction) = if number < 0 {
+        (number.unsigned_abs(), "-", "назад")
+    } else {
+        (number.unsigned_abs(), "+", "вперёд")
+    };
+    Ok((
+        vec!["position".to_owned(), format!("{amount}{sign}")],
+        format!("Перемотка {direction} на {amount} с"),
+    ))
+}
+
+fn set_media(action: &AgentAction) -> Result<ActionSummary, String> {
+    let value = action.query().ok_or("Не указано действие с плеером.")?;
+    media_control(value)
+}
+
+fn media_control(value: &str) -> Result<ActionSummary, String> {
+    let (args, title) = playerctl_media_args(value)?;
+    let output = Command::new("playerctl")
+        .args(&args)
+        .output()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "playerctl не установлен.".to_owned()
+            } else {
+                format!("не удалось запустить playerctl: {error}")
+            }
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("no players found") {
+            return Err("активный плеер не найден. Запустите воспроизведение в приложении."
+                .to_owned());
+        }
+        return Err("playerctl не смог управлять плеером.".to_owned());
+    }
     Ok(ActionSummary::terminal(title.clone(), title))
 }
 
