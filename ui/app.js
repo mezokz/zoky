@@ -40,6 +40,7 @@ const modelErrorText = document.getElementById("model-error-text");
 const bannerRetry = document.getElementById("banner-retry");
 const modelPathInput = document.getElementById("model-path");
 const modelBrowseButton = document.getElementById("model-browse");
+const updateAppButton = document.getElementById("update-app");
 const gpuLayersInput = document.getElementById("gpu-layers");
 const contextSizeInput = document.getElementById("context-size");
 const fileManagerInput = document.getElementById("file-manager");
@@ -368,6 +369,21 @@ async function openSettings() {
   if (!settingsDialog.open) {
     settingsDialog.showModal();
     settingsDialog.focus({ preventScroll: true });
+  }
+}
+
+async function updateApp() {
+  updateAppButton.disabled = true;
+  try {
+    formStatus.textContent = "Скачиваю обновление…";
+    await invoke("update_from_github");
+    formStatus.textContent = "Собираю и устанавливаю…";
+    await invoke("install_binary");
+    formStatus.textContent = "Готово: установлено в ~/.local/bin/zoky";
+  } catch (error) {
+    formStatus.textContent = String(error);
+  } finally {
+    updateAppButton.disabled = false;
   }
 }
 
@@ -770,6 +786,9 @@ async function init() {
   });
   modelBrowseButton.addEventListener("click", () => {
     void browseModel();
+  });
+  updateAppButton.addEventListener("click", () => {
+    void updateApp();
   });
 
   updateChatState();

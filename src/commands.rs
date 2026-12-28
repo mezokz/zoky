@@ -57,6 +57,22 @@ pub async fn default_models_dir() -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn update_from_github() -> Result<String, String> {
+    run_blocking(zoky_app::update::git_pull).await
+}
+
+#[tauri::command]
+pub async fn install_binary() -> Result<String, String> {
+    run_blocking(zoky_app::update::install_binary).await
+}
+
+async fn run_blocking(task: fn() -> Result<String, String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|error| format!("Фоновая задача завершилась аварийно: {error}"))?
+}
+
+#[tauri::command]
 pub fn check_llama_server() -> bool {
     zoky_app::llama_server_available()
 }

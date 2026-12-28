@@ -834,6 +834,16 @@ button:focus-visible {
   font-weight: 500;
 }
 
+.settings__update {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings__update .button {
+  flex: 1 1 auto;
+}
+
 .field {
   display: flex;
   flex-direction: column;

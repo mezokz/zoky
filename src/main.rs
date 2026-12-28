@@ -42,6 +42,8 @@ fn main() {
             commands::install_default_model,
             commands::cancel_model_install,
             commands::open_url,
+            commands::update_from_github,
+            commands::install_binary,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZoKy");

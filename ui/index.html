@@ -250,11 +250,14 @@
               spellcheck="false"
             />
           </label>
-          <p class="hint">
-            Слои GPU: 0 — только CPU, 99 — все слои на GPU (нужна
-            Vulkan/CUDA-сборка llama-server).
-          </p>
-          <p class="hint">Папка моделей по умолчанию: <code>~/zoky/models</code>.</p>
+        </section>
+        <section class="settings__section">
+          <h3>Обновление</h3>
+          <div class="settings__update">
+            <button class="button button--quiet" id="update-app" type="button">
+              Обновить
+            </button>
+          </div>
         </section>
 
         <p class="form-status" id="form-status" role="status"></p>

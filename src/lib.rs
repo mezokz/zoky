@@ -5,6 +5,7 @@ pub mod core;
 pub mod llm;
 pub mod runtime;
 pub mod server;
+pub mod update;
 
 pub use apps::{
     AppMatch, InstalledApp, find_best_app, find_matching_apps, find_matching_apps_with_confidence,
