@@ -1,12 +1,15 @@
 # ZoKy
 
 Пожертвовать:
+btc-segwit
 ```btc-segwit
 bc1ql38n638ex6wrxjrctudfwcphc0zks3udnh3qs3
 ```
+evm-popular
 ```evm-popular
 0x714FcfE768DF87eB0dd48d748D56390D5AcDF51C
 ```
+solana
 ```solana
 8gnW3uTW9f1FjHRriukhXh42UxQgGtNmZpFmCraqgbzP
 ```
