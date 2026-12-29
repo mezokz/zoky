@@ -1381,6 +1381,10 @@ select.field__input {
   background: var(--color-surface);
 }
 
+.voice__mic-off:focus-visible {
+  outline: none;
+}
+
 .voice__mic-off .icon {
   width: 16px;
   height: 16px;
@@ -1626,32 +1630,44 @@ button.nav-item:hover {
     flex-direction: column;
   }
 
+  .workspace {
+    height: auto;
+    min-height: 0;
+  }
+
   .sidebar {
-    margin: 8px 8px 0;
+    align-self: center;
+    margin: 8px 0 0;
     flex-direction: row;
     align-items: center;
     gap: 12px;
-    width: auto;
-    padding: 8px 14px;
+    width: fit-content;
+    padding: 8px 10px;
   }
 
-  .sidebar__nav {
+  .sidebar > :not(.sidebar__nav) {
     display: none;
   }
 
-  .brand {
-    padding: 0;
+  .sidebar__nav {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    width: auto;
+    margin-top: 0;
   }
 
-  .sidebar__footer {
-    margin: 0 0 0 auto;
-    padding: 0;
-    border: 0;
+  .sidebar__nav > .nav-item {
+    display: none;
+  }
+
+  .sidebar__nav > #chat-open,
+  .sidebar__nav > #voice-open {
+    display: inline-flex;
   }
 
   .top {
-    height: 48px;
-    padding: 0 16px;
+    display: none;
   }
 
   .banner {
@@ -1660,11 +1676,12 @@ button.nav-item:hover {
 
   .chat {
     gap: 16px;
-    padding: 64px 16px 100px;
+    padding: 64px 16px 48px;
+    scroll-padding-bottom: 48px;
   }
 
   .composer {
-    padding: 12px 16px 16px;
+    display: none;
   }
 
   .setup,

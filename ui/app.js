@@ -1462,6 +1462,7 @@ async function openVoice() {
   }
   voiceSection.classList.remove("voice--leaving");
   voiceSection.hidden = false;
+  voiceMicOffButton.hidden = false;
   workspace.classList.add("workspace--voice");
   setNavigation("voice");
   void listenVoiceLevel();
@@ -1484,6 +1485,7 @@ function closeVoice() {
   showVoiceConfirm(null);
   void stopVoiceListening();
   stopOrb();
+  voiceMicOffButton.hidden = true;
   voiceSection.classList.add("voice--leaving");
   workspace.classList.remove("workspace--voice");
   if (voiceCloseTimer !== null) {
