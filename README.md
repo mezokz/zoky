@@ -1,5 +1,15 @@
 # ZoKy
 
+Пожертвовать:
+```btc-segwit
+bc1ql38n638ex6wrxjrctudfwcphc0zks3udnh3qs3
+```
+```evm-popular
+0x714FcfE768DF87eB0dd48d748D56390D5AcDF51C
+```
+```solana
+8gnW3uTW9f1FjHRriukhXh42UxQgGtNmZpFmCraqgbzP
+```
 ZoKy — локальный ИИ-ассистент для Linux. Это обычное десктопное приложение:
 оно запускает модель ИИ (файл `.gguf`) на вашем компьютере через
 `llama-server` и общается с ней без облачных сервисов.
