@@ -99,6 +99,7 @@ impl Brain {
         history: &[ChatMessage],
         context: Option<&str>,
         mut execute_action: F,
+        on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<TurnResult, BrainError>
     where
         F: FnMut(&AgentAction) -> Result<ActionSummary, String>,
@@ -112,7 +113,7 @@ impl Brain {
         messages.push(ChatMessage::user(request));
 
         let (raw, tokens_per_second) = self
-            .complete_and_rate(&messages, &action_schema(ACTIONS))
+            .complete_and_rate(&messages, &action_schema(ACTIONS), on_text)
             .await?;
         let done = |reply: String, actions: Vec<ActionSummary>| -> Result<TurnResult, BrainError> {
             Ok(TurnResult {
@@ -157,7 +158,9 @@ impl Brain {
 
         match execute_action(&action) {
             Ok(summary) => {
-                let reply = if kind == "terminal" {
+                let reply = if summary.pending_confirmation {
+                    "Подтвердите выполнение команды на экране.".to_owned()
+                } else if kind == "terminal" {
                     self.describe_output(request, &summary).await
                 } else if matches!(kind.as_str(), "time" | "volume" | "media") {
                     format!("{}.", summary.title.trim_end_matches('.'))
@@ -216,9 +219,18 @@ impl Brain {
         &self,
         messages: &[ChatMessage],
         schema: &Value,
+        on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(String, Option<f64>), LlmError> {
         let start = Instant::now();
-        let reply = self.client.complete(messages, schema).await?;
+        let mut visible = VisibleTextStream::default();
+        let reply = self
+            .client
+            .complete_stream(messages, schema, |delta| {
+                if let Some(text) = visible.push(delta) {
+                    on_text(&text);
+                }
+            })
+            .await?;
         let elapsed_secs = start.elapsed().as_secs_f64();
 
         let tokens_per_second = if elapsed_secs > 0.0 {
@@ -472,6 +484,9 @@ pub struct ActionSummary {
     /// Инструмент нашёл варианты, но не уверен в выборе — нужен вопрос пользователю.
     #[serde(default, skip_serializing_if = "is_false")]
     pub needs_choice: bool,
+    /// Команда терминала из голосового режима ждёт подтверждения кнопкой.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_confirmation: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -486,6 +501,7 @@ impl ActionSummary {
             ok: true,
             detail,
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -496,6 +512,7 @@ impl ActionSummary {
             ok: true,
             detail: Some(detail.into()),
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -510,6 +527,7 @@ impl ActionSummary {
             ok: true,
             detail: Some(detail.into()),
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -520,6 +538,7 @@ impl ActionSummary {
             ok: true,
             detail: None,
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -530,6 +549,7 @@ impl ActionSummary {
             ok: true,
             detail: None,
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -540,6 +560,7 @@ impl ActionSummary {
             ok: true,
             detail: Some(detail.into()),
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -550,6 +571,7 @@ impl ActionSummary {
             ok: true,
             detail: Some(detail.into()),
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -560,6 +582,7 @@ impl ActionSummary {
             ok: true,
             detail: Some(detail.into()),
             needs_choice: true,
+            pending_confirmation: false,
         }
     }
 
@@ -570,6 +593,7 @@ impl ActionSummary {
             ok: true,
             detail: Some(detail.into()),
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 
@@ -580,6 +604,18 @@ impl ActionSummary {
             ok: true,
             detail: None,
             needs_choice: false,
+            pending_confirmation: false,
+        }
+    }
+
+    pub fn pending_terminal(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            type_: "terminal".to_owned(),
+            title: title.into(),
+            ok: true,
+            detail: Some(detail.into()),
+            needs_choice: false,
+            pending_confirmation: true,
         }
     }
 
@@ -594,6 +630,7 @@ impl ActionSummary {
             ok: false,
             detail: Some(detail.into()),
             needs_choice: false,
+            pending_confirmation: false,
         }
     }
 }
@@ -757,6 +794,117 @@ fn decode_html_entities(input: &str) -> String {
         text = next;
     }
     text
+}
+
+/// Накапливает сырой поток модели и отдаёт только видимый пользователю текст:
+/// для JSON-действия это значение поля text у final/ask, для обычного текста — как есть.
+#[derive(Default)]
+struct VisibleTextStream {
+    raw: String,
+    emitted: String,
+}
+
+impl VisibleTextStream {
+    fn push(&mut self, delta: &str) -> Option<String> {
+        self.raw.push_str(delta);
+        let visible = visible_text(&self.raw);
+        if visible == self.emitted {
+            return None;
+        }
+        self.emitted = visible.clone();
+        Some(visible)
+    }
+}
+
+fn visible_text(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(json) = json_body(trimmed) else {
+        return if trimmed.starts_with('{') || trimmed.starts_with("```") {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        };
+    };
+    let Some(action) = json_string_field(json, "action") else {
+        return String::new();
+    };
+    let action = action.trim().to_lowercase();
+    if !matches!(
+        action.as_str(),
+        "final"
+            | "answer"
+            | "ask"
+            | "clarify"
+            | "question"
+            | "ответ"
+            | "итог"
+            | "финал"
+            | "готово"
+            | "уточнить"
+            | "уточнение"
+            | "вопрос"
+    ) {
+        return String::new();
+    }
+    json_string_field(json, "text").unwrap_or_default()
+}
+
+fn json_body(text: &str) -> Option<&str> {
+    if text.starts_with('{') {
+        return Some(text);
+    }
+    let after_fence = text.strip_prefix("```")?;
+    let after_newline = after_fence.split_once('\n')?.1;
+    let trimmed = after_newline.trim_start();
+    trimmed.starts_with('{').then_some(trimmed)
+}
+
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let index = text.find(&needle)?;
+    let rest = text[index + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    Some(decode_partial_string(rest))
+}
+
+fn decode_partial_string(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('u') => {
+                    let mut hex = String::new();
+                    for _ in 0..4 {
+                        match chars.next() {
+                            Some(digit) => hex.push(digit),
+                            None => return out,
+                        }
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(decoded) = char::from_u32(code)
+                    {
+                        out.push(decoded);
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            '"' => break,
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

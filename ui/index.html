@@ -14,8 +14,10 @@
         </div>
 
         <nav class="sidebar__nav" aria-label="Разделы">
-          <div
+          <button
             class="nav-item nav-item--active"
+            id="chat-open"
+            type="button"
             aria-label="Чат"
             aria-current="page"
             title="Чат"
@@ -32,7 +34,29 @@
             >
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
             </svg>
-          </div>
+          </button>
+          <button
+            class="nav-item"
+            id="voice-open"
+            type="button"
+            aria-label="Голосовой ввод"
+            title="Голосовой ввод"
+          >
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <path d="M12 19v3" />
+            </svg>
+          </button>
         </nav>
 
         <div class="sidebar__footer">
@@ -171,11 +195,77 @@
             </button>
           </div>
         </form>
+
+        <section class="voice" id="voice" hidden aria-label="Голосовой ввод">
+          <div class="voice__stage" id="voice-stage" hidden>
+            <div class="voice__orb" id="voice-orb">
+              <canvas class="voice__canvas" id="voice-canvas" aria-hidden="true"></canvas>
+            </div>
+          </div>
+
+          <div class="voice__setup" id="voice-setup" hidden>
+            <h2 class="voice__setup-title" id="voice-setup-title">
+              STT-модель не установлена
+            </h2>
+            <p class="voice__setup-lead" id="voice-setup-lead">
+              Скачайте стандартную модель или укажите файл в настройках.
+            </p>
+            <div class="voice__setup-actions">
+              <button class="button button--primary" id="voice-install" type="button">
+                Установить STT-модель
+              </button>
+              <button class="button button--quiet" id="voice-open-settings" type="button">
+                Открыть настройки
+              </button>
+              <button class="button button--quiet" id="voice-cancel-install" type="button" hidden>
+                Отменить
+              </button>
+            </div>
+            <p class="voice__setup-error" id="voice-setup-error" hidden role="alert"></p>
+          </div>
+
+          <div class="voice__answer" id="voice-answer" hidden>
+            <p class="voice__reply" id="voice-reply" aria-live="polite"></p>
+            <div class="voice__confirm" id="voice-confirm" hidden>
+              <p class="voice__confirm-text">
+                <span class="voice__confirm-label">Команда</span>
+                <code id="voice-confirm-command"></code>
+              </p>
+              <div class="voice__confirm-actions">
+                <button class="button button--primary" id="voice-confirm-run" type="button">
+                  Выполнить
+                </button>
+                <button class="button button--quiet" id="voice-confirm-cancel" type="button">
+                  Отмена
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button class="voice__mic-off" id="voice-mic-off" type="button">
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M2 2l20 20" />
+              <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6" />
+              <path d="M17 16.95A7 7 0 0 1 5 12v-2M12 19v3" />
+            </svg>
+            <span>Выключить микрофон</span>
+          </button>
+        </section>
       </div>
     </div>
 
     <dialog class="settings" id="settings" tabindex="-1" aria-labelledby="settings-title">
       <form class="settings__form" id="settings-form">
+        <div class="settings__scroll">
         <header class="settings__header">
           <h2 id="settings-title">Настройки</h2>
           <button
@@ -250,6 +340,27 @@
               spellcheck="false"
             />
           </label>
+          <label class="field">
+            <span class="field__label">Микрофон</span>
+            <select class="field__input" id="microphone">
+              <option value="">Системный</option>
+            </select>
+          </label>
+          <div class="field">
+            <label class="field__label" for="stt-model-path">STT-модель</label>
+            <div class="field__controls">
+              <input
+                class="field__input"
+                id="stt-model-path"
+                type="text"
+                placeholder="Путь к STT-модели .gguf"
+                autocomplete="off"
+              />
+              <button class="button button--quiet" id="stt-model-browse" type="button">
+                Выбрать
+              </button>
+            </div>
+          </div>
         </section>
         <section class="settings__section">
           <h3>Обновление</h3>
@@ -261,6 +372,7 @@
         </section>
 
         <p class="form-status" id="form-status" role="status"></p>
+        </div>
 
         <div class="settings__actions">
           <button class="button button--quiet" id="settings-cancel" type="button">

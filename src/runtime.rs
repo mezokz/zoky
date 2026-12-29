@@ -151,16 +151,7 @@ pub async fn provision_llama_server(
             .parent()
             .ok_or_else(|| "Не удалось определить папку llama-server".to_owned())?;
 
-        if runtime_dir.exists() {
-            fs::remove_dir_all(&runtime_dir).map_err(|error| {
-                format!(
-                    "Не удалось заменить старую установку {}: {error}",
-                    runtime_dir.display()
-                )
-            })?;
-        }
-        fs::rename(source_dir, &runtime_dir)
-            .map_err(|error| format!("Не удалось установить llama-server: {error}"))?;
+        replace_runtime_keep_audio(source_dir, &runtime_dir)?;
 
         let installed = runtime_dir.join(LLAMA_SERVER_BINARY);
         #[cfg(unix)]
@@ -188,6 +179,45 @@ pub async fn provision_llama_server(
         let _ = fs::remove_dir_all(&extract_dir);
     }
     result
+}
+
+/// Обновление llama-server не должно трогать отдельную установку audio.cpp:
+/// у обоих свои libggml с одинаковыми именами, поэтому audio/ сохраняем.
+fn replace_runtime_keep_audio(source_dir: &Path, runtime_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(runtime_dir)
+        .map_err(|error| format!("Не удалось создать {}: {error}", runtime_dir.display()))?;
+    for entry in fs::read_dir(runtime_dir)
+        .map_err(|error| format!("Не удалось прочитать {}: {error}", runtime_dir.display()))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.file_name() == "audio" {
+            continue;
+        }
+        let path = entry.path();
+        let result = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        result.map_err(|error| {
+            format!(
+                "Не удалось заменить старую установку {}: {error}",
+                runtime_dir.display()
+            )
+        })?;
+    }
+    for entry in fs::read_dir(source_dir)
+        .map_err(|error| format!("Не удалось прочитать {}: {error}", source_dir.display()))?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        if name == "audio" {
+            continue;
+        }
+        fs::rename(entry.path(), runtime_dir.join(name))
+            .map_err(|error| format!("Не удалось установить llama-server: {error}"))?;
+    }
+    Ok(())
 }
 
 fn select_linux_asset(

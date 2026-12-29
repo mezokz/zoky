@@ -132,6 +132,97 @@ impl LlmClient {
         Ok(content.to_owned())
     }
 
+    /// Потоковый вариант complete: отдаёт видимые дельты текста по мере
+    /// генерации и возвращает полный ответ модели.
+    pub async fn complete_stream(
+        &self,
+        messages: &[ChatMessage],
+        schema: &Value,
+        mut on_delta: impl FnMut(&str),
+    ) -> Result<String, LlmError> {
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": true,
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "response_format": { "type": "json_object", "schema": schema },
+            "chat_template_kwargs": { "enable_thinking": false },
+        });
+
+        let mut response = self.post_stream(&body).await?;
+        if response.status().as_u16() == 400 {
+            let _ = response.text().await;
+            body["response_format"] = json!({ "type": "json_object" });
+            response = self.post_stream(&body).await?;
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response
+                .text()
+                .await
+                .map_err(|error| LlmError::Transport(error.to_string()))?;
+            return Err(LlmError::Status {
+                status: status.as_u16(),
+                body: truncate(&text),
+            });
+        }
+
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut content = String::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| LlmError::Transport(error.to_string()))?
+        {
+            buffer.extend_from_slice(&chunk);
+            while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=position).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                let Ok(payload) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(error) = payload
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                {
+                    return Err(LlmError::InvalidResponse(error.to_owned()));
+                }
+                if let Some(delta) = payload
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    content.push_str(delta);
+                    on_delta(delta);
+                }
+            }
+        }
+        if content.trim().is_empty() {
+            return Err(LlmError::InvalidResponse(
+                "модель вернула пустой ответ".to_owned(),
+            ));
+        }
+        Ok(content)
+    }
+
+    async fn post_stream(&self, body: &Value) -> Result<reqwest::Response, LlmError> {
+        self.http
+            .post(&self.endpoint)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| LlmError::Transport(error.to_string()))
+    }
+
     async fn post(&self, body: &Value) -> Result<(reqwest::StatusCode, String), LlmError> {
         let response = self
             .http

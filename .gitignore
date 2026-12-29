@@ -6,6 +6,7 @@
 
 # Logs and runtime artifacts
 /logs/
+/runtime/
 *.log
 *.pid
 

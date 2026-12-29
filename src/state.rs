@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tauri::Emitter;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use zoky_app::audio::{AudioServer, provision_audio_server, start_audio_server};
 use zoky_app::apps::{
     InstalledApp, find_exact_app, find_matching_apps_with_confidence,
     launch_installed_app, list_installed_apps,
@@ -14,6 +16,8 @@ use zoky_app::apps::{
 use zoky_app::brain::{ActionSummary, AgentAction};
 use zoky_app::config::Settings;
 use zoky_app::core::ChatMessage;
+use zoky_app::stt::transcribe;
+use zoky_app::voice::{CancelToken, RecordOutcome, record_phrase};
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
 const MAX_CLARIFICATION_MESSAGES: usize = 6;
@@ -27,6 +31,13 @@ struct PendingClarification {
     close_options: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SttInstallState {
+    downloaded: u64,
+    total: Option<u64>,
+    error: Option<String>,
+}
+
 pub struct AppState {
     settings: RwLock<Settings>,
     settings_error: Mutex<Option<String>>,
@@ -37,6 +48,13 @@ pub struct AppState {
     install_running: AtomicBool,
     install_cancel: AtomicBool,
     install_cancel_notify: Notify,
+    stt_install_running: AtomicBool,
+    stt_install_cancel: AtomicBool,
+    stt_install_cancel_notify: Notify,
+    stt_install_state: Mutex<SttInstallState>,
+    stt_server: AsyncMutex<Option<AudioServer>>,
+    voice_cancel: Mutex<Option<Arc<CancelToken>>>,
+    pending_terminal: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -51,6 +69,7 @@ impl AppState {
         if let Err(error) = zoky_app::config::migrate_legacy_model_paths(&mut settings) {
             tracing::warn!(error = %error, "failed to migrate legacy model path");
         }
+        settings.normalize();
         let status = initial_status(&settings);
 
         Self {
@@ -63,6 +82,13 @@ impl AppState {
             install_running: AtomicBool::new(false),
             install_cancel: AtomicBool::new(false),
             install_cancel_notify: Notify::new(),
+            stt_install_running: AtomicBool::new(false),
+            stt_install_cancel: AtomicBool::new(false),
+            stt_install_cancel_notify: Notify::new(),
+            stt_install_state: Mutex::new(SttInstallState::default()),
+            stt_server: AsyncMutex::new(None),
+            voice_cancel: Mutex::new(None),
+            pending_terminal: Mutex::new(None),
         }
     }
 
@@ -248,11 +274,371 @@ impl AppState {
         });
     }
 
-    pub async fn send_message(&self, text: &str) -> Result<TurnResult, String> {
+    pub fn stt_model_status(&self) -> SttModelStatusView {
+        let settings = self
+            .settings
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let path = settings.stt_model_path.trim().to_owned();
+        let installed = !path.is_empty() && Path::new(&path).is_file();
+        let installing = self.stt_install_running.load(Ordering::SeqCst);
+        let state = self
+            .stt_install_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        SttModelStatusView {
+            path,
+            installed,
+            installing,
+            downloaded: state.downloaded,
+            total: state.total,
+            error: if installed || installing {
+                None
+            } else {
+                state.error
+            },
+        }
+    }
+
+    /// Запускает фоновую установку стандартной STT-модели.
+    pub fn start_stt_model_install(self: &Arc<Self>) -> Result<(), String> {
+        if self.stt_install_running.swap(true, Ordering::SeqCst) {
+            return Err("Установка STT-модели уже идёт".to_owned());
+        }
+        self.stt_install_cancel.store(false, Ordering::SeqCst);
+        *self
+            .stt_install_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = SttInstallState::default();
+
+        let state = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let progress_state = Arc::clone(&state);
+            let progress = move |downloaded: u64, total: Option<u64>| {
+                if !progress_state.stt_install_cancel.load(Ordering::SeqCst) {
+                    let mut install = progress_state
+                        .stt_install_state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    install.downloaded = downloaded;
+                    install.total = total;
+                }
+            };
+            let result = zoky_app::config::provision_stt_model(
+                &state.stt_install_cancel,
+                &state.stt_install_cancel_notify,
+                progress,
+            )
+            .await;
+            state.stt_install_running.store(false, Ordering::SeqCst);
+
+            if state.stt_install_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+
+            match result {
+                Ok(path) => {
+                    let path = path
+                        .canonicalize()
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .into_owned();
+                    let save_result = {
+                        let mut settings = state
+                            .settings
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        settings.stt_model_path = path;
+                        settings.save()
+                    };
+                    match save_result {
+                        Ok(()) => {
+                            *state
+                                .settings_error
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = None;
+                            state.stop_voice_server().await;
+                            *state
+                                .stt_install_state
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                SttInstallState::default();
+                        }
+                        Err(error) => {
+                            let mut install = state
+                                .stt_install_state
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            install.error =
+                                Some(format!("Не удалось сохранить путь STT-модели: {error}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let mut install = state
+                        .stt_install_state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    install.error = Some(format!("Не удалось установить STT-модель: {error}"));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn cancel_stt_model_install(&self) {
+        if !self.stt_install_running.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stt_install_cancel.store(true, Ordering::SeqCst);
+        self.stt_install_cancel_notify.notify_one();
+        *self
+            .stt_install_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = SttInstallState::default();
+    }
+
+    async fn stop_voice_server(&self) {
+        let server = self.stt_server.lock().await.take();
+        if let Some(mut server) = server {
+            let _ = tauri::async_runtime::spawn_blocking(move || server.stop()).await;
+        }
+    }
+
+    pub fn stop_voice_server_now(&self) {
+        if let Ok(mut guard) = self.stt_server.try_lock()
+            && let Some(mut server) = guard.take()
+        {
+            server.stop();
+        }
+    }
+
+    async fn ensure_audio_server(self: &Arc<Self>) -> Result<String, String> {
+        let mut guard = self.stt_server.lock().await;
+        if let Some(server) = guard.as_ref() {
+            if server.is_alive() {
+                return Ok(server.base_url().to_owned());
+            }
+            guard.take();
+        }
+
+        let model_path = self
+            .settings
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .stt_model_path
+            .trim()
+            .to_owned();
+        if model_path.is_empty() || !Path::new(&model_path).is_file() {
+            return Err(
+                "STT-модель не установлена. Установите её или выберите файл в настройках."
+                    .to_owned(),
+            );
+        }
+
+        provision_audio_server(|_, _| {}).await?;
+        let server = start_audio_server(Path::new(&model_path))
+            .await
+            .map_err(|error| error.to_string())?;
+        let base_url = server.base_url().to_owned();
+        *guard = Some(server);
+        Ok(base_url)
+    }
+
+    /// Записывает фразу и отправляет её в audio.cpp. Сервер поднимается
+    /// параллельно записи, а отмена сразу обрывает и запись, и ожидание.
+    pub async fn voice_listen(
+        self: &Arc<Self>,
+        app: &tauri::AppHandle,
+    ) -> Result<VoiceListenResult, String> {
+        let token = Arc::new(CancelToken::new());
+        {
+            let mut guard = self
+                .voice_cancel
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(previous) = guard.replace(Arc::clone(&token)) {
+                previous.cancel();
+            }
+        }
+        *self
+            .pending_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+
+        let settings = self
+            .settings
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let model_path = settings.stt_model_path.trim();
+        if model_path.is_empty() || !Path::new(model_path).is_file() {
+            self.clear_voice_token(&token);
+            return Err(
+                "STT-модель не установлена. Установите её или выберите файл в настройках."
+                    .to_owned(),
+            );
+        }
+
+        let state_for_server = Arc::clone(self);
+        let ensure_task =
+            tauri::async_runtime::spawn(async move { state_for_server.ensure_audio_server().await });
+
+        let level_app = app.clone();
+        let record_token = Arc::clone(&token);
+        let record = record_phrase(
+            settings.microphone.trim(),
+            &record_token,
+            move |level| {
+                let _ = level_app.emit("voice-level", level);
+            },
+        )
+        .await;
+        let _ = app.emit("voice-level", 0.0_f32);
+        let samples = match record {
+            Ok(RecordOutcome::Phrase(samples)) => samples,
+            Ok(RecordOutcome::NoSpeech) => {
+                self.clear_voice_token(&token);
+                return Ok(VoiceListenResult {
+                    cancelled: false,
+                    text: None,
+                });
+            }
+            Ok(RecordOutcome::Cancelled) => {
+                self.clear_voice_token(&token);
+                return Ok(VoiceListenResult {
+                    cancelled: true,
+                    text: None,
+                });
+            }
+            Err(error) => {
+                self.clear_voice_token(&token);
+                return Err(error.to_string());
+            }
+        };
+        let _ = app.emit("voice-thinking", true);
+
+        let base_url = tokio::select! {
+            _ = token.wait() => {
+                self.clear_voice_token(&token);
+                return Ok(VoiceListenResult { cancelled: true, text: None });
+            }
+            result = ensure_task => match result {
+                Ok(Ok(base_url)) => base_url,
+                Ok(Err(error)) => {
+                    self.clear_voice_token(&token);
+                    return Err(error);
+                }
+                Err(error) => {
+                    self.clear_voice_token(&token);
+                    return Err(format!("Подготовка STT завершилась аварийно: {error}"));
+                }
+            },
+        };
+
+        let text = tokio::select! {
+            _ = token.wait() => {
+                self.clear_voice_token(&token);
+                return Ok(VoiceListenResult { cancelled: true, text: None });
+            }
+            result = transcribe(&base_url, &samples, "ru") => match result {
+                Ok(text) => text,
+                Err(error) => {
+                    self.clear_voice_token(&token);
+                    return Err(error.to_string());
+                }
+            },
+        };
+
+        self.clear_voice_token(&token);
+        Ok(VoiceListenResult {
+            cancelled: false,
+            text: Some(text),
+        })
+    }
+
+    fn clear_voice_token(&self, token: &Arc<CancelToken>) {
+        let mut guard = self
+            .voice_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, token))
+        {
+            *guard = None;
+        }
+    }
+
+    /// Микрофон выключен или экран закрыт: запись и ожидание STT прекращаются.
+    pub fn cancel_voice(&self) {
+        let token = self
+            .voice_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        *self
+            .pending_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// Выполняет голосовую команду терминала только после нажатия кнопки.
+    pub async fn confirm_voice_terminal(&self) -> Result<TurnResult, String> {
+        let command = self
+            .pending_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or_else(|| "Нет команды терминала для подтверждения".to_owned())?;
+        let action = AgentAction {
+            action: "terminal".to_owned(),
+            command: Some(command.clone()),
+            target: None,
+            url: None,
+            path: None,
+            query: None,
+            text: None,
+        };
+        match execute_terminal(&action) {
+            Ok(summary) => Ok(TurnResult {
+                reply: "Команда выполнена.".to_owned(),
+                tokens_per_second: None,
+                actions: vec![summary],
+            }),
+            Err(error) => Ok(TurnResult {
+                reply: "Команда не выполнена.".to_owned(),
+                tokens_per_second: None,
+                actions: vec![ActionSummary::failed("terminal", command, error)],
+            }),
+        }
+    }
+
+    pub fn cancel_voice_terminal(&self) {
+        *self
+            .pending_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    pub async fn send_message(
+        &self,
+        text: &str,
+        voice: bool,
+        mut on_text: impl FnMut(&str) + Send,
+    ) -> Result<TurnResult, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("Пустое сообщение".to_owned());
         }
+        *self
+            .pending_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
 
         let previous = self
             .pending_clarification
@@ -269,7 +655,8 @@ impl AppState {
                 Ok(self.close_request_result(&query, text, &apps, pending.history.clone()))
             } else {
                 // Ответ на уточнение: в модель уходит короткий фрагмент диалога.
-                self.send_message_single(text, &pending.history).await
+                self.send_message_single(text, &pending.history, voice, &mut on_text)
+                    .await
             }
         } else if let Some(parts) = split_compound_request(text) {
             let mut combined = TurnResult {
@@ -279,7 +666,11 @@ impl AppState {
             };
             let mut outcome: Result<(), String> = Ok(());
             for part in parts {
-                match self.send_message_single(&part, &[]).await {
+                on_text("");
+                match self
+                    .send_message_single(&part, &[], voice, &mut on_text)
+                    .await
+                {
                     Ok(mut part_result) => {
                         if !part_result.reply.trim().is_empty() {
                             if !combined.reply.is_empty() {
@@ -291,8 +682,12 @@ impl AppState {
                             combined.tokens_per_second = part_result.tokens_per_second;
                         }
                         let asked = asks_for_clarification(&part_result);
+                        let needs_confirmation = part_result
+                            .actions
+                            .iter()
+                            .any(|action| action.pending_confirmation);
                         combined.actions.append(&mut part_result.actions);
-                        if asked {
+                        if asked || needs_confirmation {
                             break;
                         }
                     }
@@ -304,7 +699,8 @@ impl AppState {
             }
             outcome.map(|()| combined)
         } else {
-            self.send_message_single(text, &[]).await
+            self.send_message_single(text, &[], voice, &mut on_text)
+                .await
         };
 
         let result = match result {
@@ -353,6 +749,8 @@ impl AppState {
         &self,
         text: &str,
         history: &[ChatMessage],
+        voice: bool,
+        on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<TurnResult, String> {
         let text = text.trim();
 
@@ -402,7 +800,26 @@ impl AppState {
                 "time" => current_time(),
                 "volume" => set_volume(action),
                 "media" => set_media(action),
-                "terminal" => execute_terminal(action),
+                "terminal" => {
+                    if voice {
+                        let command = action
+                            .command()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| "Не указана команда терминала.".to_owned())?;
+                        *self
+                            .pending_terminal
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) =
+                            Some(command.to_owned());
+                        Ok(ActionSummary::pending_terminal(
+                            command.to_owned(),
+                            "Ожидает подтверждения",
+                        ))
+                    } else {
+                        execute_terminal(action)
+                    }
+                }
                 "close_app" => execute_close_app(action, &apps),
                 "search_google" => execute_search(action, "search_google", "Google"),
                 "search_youtube" => execute_search(action, "search_youtube", "YouTube"),
@@ -411,7 +828,7 @@ impl AppState {
         };
 
         let result = brain
-            .handle(text, history, context, &mut execute_action)
+            .handle(text, history, context, &mut execute_action, on_text)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -506,6 +923,14 @@ impl AppState {
         self: &Arc<Self>,
         settings: Settings,
     ) -> Result<SettingsView, String> {
+        let mut settings = settings;
+        settings.normalize();
+        let stt_changed = self
+            .settings
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .stt_model_path
+            != settings.stt_model_path;
         settings.validate().map_err(|error| error.to_string())?;
         settings.save().map_err(|error| error.to_string())?;
 
@@ -517,6 +942,9 @@ impl AppState {
             .settings_error
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        if stt_changed {
+            self.stop_voice_server().await;
+        }
         self.restart_llm();
 
         Ok(self.settings_view())
@@ -1648,6 +2076,30 @@ fn urlencode(value: &str) -> String {
     out
 }
 
+/// Источники записи PulseAudio/PipeWire; мониторы вывода не являются
+/// микрофонами и в список не попадают.
+pub fn list_microphones() -> Vec<String> {
+    let output = match Command::new("pactl")
+        .args(["list", "sources", "short"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(error = %error, "не удалось получить список микрофонов");
+            return Vec::new();
+        }
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter(|name| !name.ends_with(".monitor"))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn initial_status(settings: &Settings) -> LlmStatus {
     let model_path = settings.local.model_path.trim();
     if model_path.is_empty() {
@@ -1768,6 +2220,22 @@ pub struct LlmStatusView {
 pub struct SettingsView {
     pub settings: Settings,
     pub settings_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SttModelStatusView {
+    pub path: String,
+    pub installed: bool,
+    pub installing: bool,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VoiceListenResult {
+    pub cancelled: bool,
+    pub text: Option<String>,
 }
 
 #[cfg(test)]
