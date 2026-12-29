@@ -9,15 +9,34 @@ use tokio::sync::Notify;
 
 pub const DEFAULT_MODEL_FILENAME: &str = "default-zoky-model.gguf";
 pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/Vikhrmodels/QVikhr-3-1.7B-Instruction-noreasoning-GGUF/resolve/main/QVikhr-3-1.7B-Instruction-noreasoning-Q8_0.gguf?download=true";
+pub const STT_MODEL_FILENAME: &str = "defaultSTT-zoky-model.gguf";
+pub const STT_MODEL_URL: &str = "https://huggingface.co/amx-community/TinyASR-GGUF/resolve/main/tinyasr-en-ru-uk-q4_0.gguf?download=true";
 pub const MODEL_INSTALL_CANCELLED: &str = "Установка модели отменена";
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Команда или название файлового менеджера; пусто — системный.
     /// Стоит перед `local`, чтобы TOML записал поле выше таблицы.
     pub file_manager: String,
+    /// Источник PulseAudio/PipeWire; пусто — системный по умолчанию.
+    pub microphone: String,
+    /// Путь к модели STT; пусто — стандартная модель в `~/zoky/models`.
+    pub stt_model_path: String,
     pub local: LocalSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            file_manager: String::new(),
+            microphone: String::new(),
+            stt_model_path: default_stt_model_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            local: LocalSettings::default(),
+        }
+    }
 }
 
 impl Settings {
@@ -28,7 +47,10 @@ impl Settings {
         }
         let raw = fs::read_to_string(&path)
             .map_err(|error| ConfigError::Read(format!("{}: {error}", path.display())))?;
-        toml::from_str(&raw).map_err(|error| ConfigError::Parse(error.to_string()))
+        let mut settings: Self =
+            toml::from_str(&raw).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        settings.normalize();
+        Ok(settings)
     }
 
     pub fn save(&self) -> Result<(), ConfigError> {
@@ -55,6 +77,14 @@ impl Settings {
             ));
         }
         Ok(())
+    }
+
+    pub fn normalize(&mut self) {
+        if self.stt_model_path.trim().is_empty()
+            && let Ok(path) = default_stt_model_path()
+        {
+            self.stt_model_path = path.to_string_lossy().into_owned();
+        }
     }
 }
 
@@ -90,6 +120,11 @@ pub fn models_dir() -> Result<PathBuf, ConfigError> {
 /// Путь, куда устанавливается стандартная модель.
 pub fn default_model_path() -> Result<PathBuf, ConfigError> {
     Ok(models_dir()?.join(DEFAULT_MODEL_FILENAME))
+}
+
+/// Путь, куда устанавливается стандартная модель STT.
+pub fn default_stt_model_path() -> Result<PathBuf, ConfigError> {
+    Ok(models_dir()?.join(STT_MODEL_FILENAME))
 }
 
 /// Папка, куда приложение устанавливает свой llama-server.
@@ -200,14 +235,45 @@ pub async fn provision_default_model(
     let models_dir = ensure_models_dir()
         .map_err(|error| format!("Не удалось создать папку моделей: {error}"))?;
     let final_path = models_dir.join(DEFAULT_MODEL_FILENAME);
-    let part_path = models_dir.join(format!("{DEFAULT_MODEL_FILENAME}.part"));
+    download_model_file(
+        DEFAULT_MODEL_URL,
+        &final_path,
+        cancel,
+        cancel_notify,
+        progress,
+    )
+    .await
+}
+
+/// Скачивает стандартную модель STT в `~/zoky/models`.
+pub async fn provision_stt_model(
+    cancel: &AtomicBool,
+    cancel_notify: &Notify,
+    progress: impl Fn(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    ensure_models_dir().map_err(|error| format!("Не удалось создать папку моделей: {error}"))?;
+    let final_path = default_stt_model_path()
+        .map_err(|error| format!("Не удалось определить путь STT-модели: {error}"))?;
+    download_model_file(STT_MODEL_URL, &final_path, cancel, cancel_notify, progress).await
+}
+
+async fn download_model_file(
+    url: &str,
+    final_path: &Path,
+    cancel: &AtomicBool,
+    cancel_notify: &Notify,
+    progress: impl Fn(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    let mut part_os = final_path.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part_path = PathBuf::from(part_os);
 
     if let Ok(meta) = fs::metadata(&final_path)
         && meta.is_file()
         && meta.len() > 0
     {
         progress(meta.len(), Some(meta.len()));
-        return Ok(final_path);
+        return Ok(final_path.to_path_buf());
     }
 
     if cancel.load(Ordering::SeqCst) {
@@ -224,7 +290,7 @@ pub async fn provision_default_model(
             let _ = fs::remove_file(&part_path);
             return Err(MODEL_INSTALL_CANCELLED.to_owned());
         }
-        result = client.get(DEFAULT_MODEL_URL).send() => {
+        result = client.get(url).send() => {
             result.map_err(|error| format!("Не удалось начать загрузку модели: {error}"))?
         }
     };
@@ -294,10 +360,10 @@ pub async fn provision_default_model(
         return Err(MODEL_INSTALL_CANCELLED.to_owned());
     }
 
-    fs::rename(&part_path, &final_path)
+    fs::rename(&part_path, final_path)
         .map_err(|error| format!("Не удалось сохранить файл модели: {error}"))?;
     progress(downloaded, Some(downloaded));
-    Ok(final_path)
+    Ok(final_path.to_path_buf())
 }
 
 #[derive(Debug, thiserror::Error)]

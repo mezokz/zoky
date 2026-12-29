@@ -1,10 +1,12 @@
 use std::process::Command;
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{Emitter, State};
 use zoky_app::config::Settings;
 
-use crate::state::{AppState, LlmStatusView, SettingsView};
+use crate::state::{
+    AppState, LlmStatusView, SettingsView, SttModelStatusView, VoiceListenResult,
+};
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsView, String> {
@@ -27,9 +29,16 @@ pub async fn llm_status(state: State<'_, Arc<AppState>>) -> Result<LlmStatusView
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
     text: String,
+    voice: Option<bool>,
 ) -> Result<zoky_app::TurnResult, String> {
-    state.inner().send_message(&text).await
+    state
+        .inner()
+        .send_message(&text, voice.unwrap_or(false), |delta| {
+            let _ = app.emit("assistant-stream", delta);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -46,6 +55,56 @@ pub async fn install_default_model(state: State<'_, Arc<AppState>>) -> Result<()
 #[tauri::command]
 pub async fn cancel_model_install(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.inner().cancel_default_model_install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn stt_model_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<SttModelStatusView, String> {
+    Ok(state.inner().stt_model_status())
+}
+
+#[tauri::command]
+pub async fn install_stt_model(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.inner().start_stt_model_install()
+}
+
+#[tauri::command]
+pub async fn cancel_stt_model_install(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.inner().cancel_stt_model_install();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_microphones() -> Result<Vec<String>, String> {
+    Ok(crate::state::list_microphones())
+}
+
+#[tauri::command]
+pub async fn voice_listen(
+    state: State<'_, Arc<AppState>>,
+    app: tauri::AppHandle,
+) -> Result<VoiceListenResult, String> {
+    state.inner().voice_listen(&app).await
+}
+
+#[tauri::command]
+pub async fn voice_cancel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.inner().cancel_voice();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn confirm_voice_terminal(
+    state: State<'_, Arc<AppState>>,
+) -> Result<zoky_app::TurnResult, String> {
+    state.inner().confirm_voice_terminal().await
+}
+
+#[tauri::command]
+pub async fn cancel_voice_terminal(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.inner().cancel_voice_terminal();
     Ok(())
 }
 

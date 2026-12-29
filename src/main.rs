@@ -41,6 +41,14 @@ fn main() {
             commands::default_models_dir,
             commands::install_default_model,
             commands::cancel_model_install,
+            commands::stt_model_status,
+            commands::install_stt_model,
+            commands::cancel_stt_model_install,
+            commands::list_microphones,
+            commands::voice_listen,
+            commands::voice_cancel,
+            commands::confirm_voice_terminal,
+            commands::cancel_voice_terminal,
             commands::open_url,
             commands::update_from_github,
             commands::install_binary,
@@ -53,6 +61,7 @@ fn main() {
             && let Some(state) = app_handle.try_state::<Arc<AppState>>()
         {
             state.stop_server_now();
+            state.stop_voice_server_now();
         }
     });
 }
