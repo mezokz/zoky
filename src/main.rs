@@ -50,6 +50,7 @@ fn main() {
             commands::cancel_stt_model_install,
             commands::list_microphones,
             commands::voice_listen,
+            commands::finish_dictation,
             commands::voice_cancel,
             commands::stop_voice_recording,
             commands::confirm_voice_terminal,

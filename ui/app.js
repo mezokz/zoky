@@ -195,8 +195,104 @@ function updateChatState() {
   }
 }
 
+const dictateButton = document.getElementById("dictate");
+const dictationBar = document.getElementById("dictation");
+const dictationWave = document.getElementById("dictation-wave");
+const dictationStop = document.getElementById("dictation-stop");
+const dictationStatus = document.getElementById("dictation-status");
+let dictation = null;
+
 function updateSendButton() {
-  sendButton.disabled = busy || messageInput.value.trim().length === 0;
+  const empty = !messageInput.value.trim();
+  const processing = Boolean(dictation?.processing);
+  messageInput.inert = Boolean(dictation);
+  dictateButton.inert = !empty || Boolean(dictation);
+  dictateButton.disabled = busy || !invoke;
+  dictationBar.inert = !dictation;
+  dictationStatus.inert = !processing;
+  dictationWave.inert = processing;
+  dictationStop.inert = processing;
+  sendButton.inert = dictation ? processing : empty;
+  sendButton.disabled = busy || processing || (!dictation && empty);
+}
+
+function drawDictationLevel(level) {
+  if (!dictation || dictation.processing) return;
+  dictation.peak = Math.max(dictation.peak, level);
+  if (++dictation.frames < 4) return;
+  const bar = dictationWave.firstElementChild;
+  bar.style.height = `${3 + 29 * dictation.peak}px`;
+  bar.style.opacity = 0.45 + dictation.peak * 0.55;
+  dictationWave.append(bar);
+  dictation.frames = dictation.peak = 0;
+}
+
+async function startDictation() {
+  if (busy || dictation || voiceOpen || messageInput.value.trim()) return;
+  const session = { processing: false, send: false, frames: 0, peak: 0 };
+  dictation = session;
+  updateSendButton();
+  const count = Math.ceil(dictationWave.clientWidth / 6) + 1;
+  dictationWave.replaceChildren(...Array.from({ length: count }, () => document.createElement("i")));
+  dictationStop.focus();
+  try {
+    const result = await invoke("voice_listen", { manual: true });
+    if (dictation !== session || result.cancelled) return;
+    const text = result.text?.trim();
+    if (!text) {
+      appendMessage("error", "Не удалось расслышать речь. Попробуйте ещё раз.");
+      return;
+    }
+    messageInput.value = text;
+  } catch (error) {
+    if (dictation === session) appendMessage("error", String(error));
+    return;
+  } finally {
+    if (dictation === session) {
+      dictation = null;
+      updateSendButton();
+      messageInput.focus();
+    }
+  }
+  if (session.send) await sendMessage(true);
+}
+
+async function finishDictation(send) {
+  const session = dictation;
+  if (!session || session.processing) return;
+  session.processing = true;
+  session.send = send;
+  updateSendButton();
+  try {
+    await invoke("finish_dictation");
+  } catch (error) {
+    if (dictation !== session) return;
+    session.processing = session.send = false;
+    updateSendButton();
+    appendMessage("error", String(error));
+  }
+}
+
+function cancelDictation() {
+  if (!dictation) return;
+  dictation = null;
+  updateSendButton();
+  messageInput.focus();
+  void invoke("stop_voice_recording").catch((error) => appendMessage("error", String(error)));
+}
+
+async function confirmDictatedActions(result) {
+  let pending = result.actions?.find((action) => action.pending_confirmation);
+  while (pending) {
+    const approved = await dialogApi.ask(pending.title, {
+      title: "Выполнить голосовую команду?",
+      okLabel: "Выполнить",
+      cancelLabel: "Отмена",
+    });
+    const next = await invoke(approved ? "confirm_voice_terminal" : "cancel_voice_terminal");
+    if (next) appendAssistantResult(next);
+    pending = next?.actions?.find((action) => action.pending_confirmation);
+  }
 }
 
 function setBusy(value) {
@@ -510,6 +606,7 @@ async function loadSettings() {
 }
 
 async function openSettings() {
+  cancelDictation();
   if (settingsDialog.open || settingsDialog.classList.contains("is-closing")) {
     return;
   }
@@ -738,7 +835,7 @@ async function requestAssistant(text, voice) {
   }
 }
 
-async function sendMessage() {
+async function sendMessage(dictated = false) {
   const text = messageInput.value.trim();
   if (!text || busy) {
     return;
@@ -748,7 +845,10 @@ async function sendMessage() {
   setBusy(true);
 
   try {
-    await requestAssistant(text, false);
+    const result = await requestAssistant(text, dictated);
+    if (dictated) {
+      await confirmDictatedActions(result).catch((error) => appendMessage("error", String(error)));
+    }
   } catch {
     // Ошибка уже показана в чате.
   } finally {
@@ -1175,6 +1275,7 @@ async function listenVoiceLevel() {
   try {
     voiceLevelUnlisten = await eventApi.listen("voice-level", (event) => {
       const value = Number(event.payload);
+      if (Number.isFinite(value)) drawDictationLevel(Math.min(1, Math.max(0, value)));
       if (!voiceMuted && Number.isFinite(value)) {
         voiceLevelValue = Math.min(1, Math.max(0, value));
       }
@@ -1209,6 +1310,10 @@ async function listenAssistantStream() {
       chat.scrollTop = chat.scrollHeight;
     });
     await eventApi.listen("voice-thinking", () => {
+      if (dictation) {
+        dictation.processing = true;
+        updateSendButton();
+      }
       if (voiceOpen) {
         voiceReply.textContent = "Думаю…";
       }
@@ -1410,7 +1515,7 @@ function startVoiceLoop() {
       ) {
         let result;
         try {
-          result = await invoke("voice_listen");
+          result = await invoke("voice_listen", { manual: false });
         } catch (error) {
           if (id === voiceLoopId && voiceOpen) {
             voiceReply.textContent = `Ошибка: ${String(error)}`;
@@ -1606,11 +1711,13 @@ function openChat() {
 }
 
 function openScenarios() {
+  cancelDictation();
   closeVoice();
   setNavigation("scenarios");
 }
 
 async function openVoice() {
+  cancelDictation();
   if (!invoke || voiceOpen) {
     return;
   }
@@ -1752,7 +1859,17 @@ async function init() {
 
   composer.addEventListener("submit", (event) => {
     event.preventDefault();
-    void sendMessage();
+    if (dictation) void finishDictation(true);
+    else void sendMessage();
+  });
+  dictateButton.addEventListener("click", startDictation);
+  dictationStop.addEventListener("click", () => void finishDictation(false));
+  document.getElementById("dictation-cancel").addEventListener("click", cancelDictation);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") cancelDictation();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelDictation();
   });
   messageInput.addEventListener("input", updateSendButton);
 

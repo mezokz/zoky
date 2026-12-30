@@ -490,6 +490,7 @@ impl AppState {
     pub async fn voice_listen(
         self: &Arc<Self>,
         app: &tauri::AppHandle,
+        manual: bool,
     ) -> Result<VoiceListenResult, String> {
         let token = Arc::new(CancelToken::new());
         {
@@ -524,6 +525,7 @@ impl AppState {
         let record = record_phrase(
             settings.microphone.trim(),
             &record_token,
+            manual,
             move |level| {
                 let _ = level_app.emit("voice-level", level);
             },
@@ -602,6 +604,16 @@ impl AppState {
             .is_some_and(|current| Arc::ptr_eq(current, token))
         {
             *guard = None;
+        }
+    }
+
+    pub fn finish_dictation(&self) {
+        let guard = self
+            .voice_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(token) = guard.as_ref() {
+            token.finish();
         }
     }
 

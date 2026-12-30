@@ -23,11 +23,16 @@ const END_THRESHOLD_FACTOR: f32 = 0.6;
 pub struct CancelToken {
     cancelled: AtomicBool,
     notify: Notify,
+    finish: Notify,
 }
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn finish(&self) {
+        self.finish.notify_one();
     }
 
     pub fn cancel(&self) {
@@ -52,11 +57,11 @@ pub enum RecordOutcome {
     Cancelled,
 }
 
-/// Записывает одну фразу: parec s16le, 16 кГц, моно; конец фразы — 0,8 с
-/// тишины относительно адаптивного уровня фона, но не дольше 20 с.
+/// В чате ждём нажатия кнопки, в голосовом режиме — паузы в речи.
 pub async fn record_phrase(
     microphone: &str,
     cancel: &CancelToken,
+    manual: bool,
     mut on_level: impl FnMut(f32),
 ) -> Result<RecordOutcome, VoiceError> {
     let mut command = Command::new("parec");
@@ -70,6 +75,9 @@ pub async fn record_phrase(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    if manual {
+        command.arg("--latency-msec=40");
+    }
     if !microphone.trim().is_empty() {
         command.arg(format!("--device={}", microphone.trim()));
     }
@@ -81,6 +89,7 @@ pub async fn record_phrase(
         .take()
         .ok_or_else(|| VoiceError::Spawn("у parec нет stdout".to_owned()))?;
 
+    let max_frames = if manual { 60 * 50 } else { MAX_FRAMES };
     let mut noise_floor = 0.005_f32;
     let mut onset_frames = 0_usize;
     let mut speech_frames = 0_usize;
@@ -93,9 +102,14 @@ pub async fn record_phrase(
     loop {
         let mut buffer = [0_u8; FRAME_BYTES];
         let read = tokio::select! {
+            biased;
             _ = cancel.wait() => {
                 let _ = child.kill().await;
                 return Ok(RecordOutcome::Cancelled);
+            }
+            _ = cancel.finish.notified(), if manual => {
+                let _ = child.kill().await;
+                break;
             }
             result = stdout.read_exact(&mut buffer) => result,
         };
@@ -105,10 +119,7 @@ pub async fn record_phrase(
             {
                 return Err(VoiceError::Exited(status.to_string()));
             }
-            if recording && speech_frames >= MIN_SPEECH_FRAMES {
-                return Ok(RecordOutcome::Phrase(samples));
-            }
-            return Ok(RecordOutcome::NoSpeech);
+            break;
         }
 
         total_frames += 1;
@@ -158,20 +169,15 @@ pub async fn record_phrase(
             samples.extend_from_slice(&frame);
         }
 
-        if recording && silence_frames >= SILENCE_FRAMES {
-            if speech_frames >= MIN_SPEECH_FRAMES {
-                let _ = child.kill().await;
-                return Ok(RecordOutcome::Phrase(samples));
-            }
-            return Ok(RecordOutcome::NoSpeech);
-        }
-        if total_frames >= MAX_FRAMES {
+        if total_frames >= max_frames || (!manual && recording && silence_frames >= SILENCE_FRAMES) {
             let _ = child.kill().await;
-            if recording && speech_frames >= MIN_SPEECH_FRAMES {
-                return Ok(RecordOutcome::Phrase(samples));
-            }
-            return Ok(RecordOutcome::NoSpeech);
+            break;
         }
+    }
+    if speech_frames >= MIN_SPEECH_FRAMES {
+        Ok(RecordOutcome::Phrase(samples))
+    } else {
+        Ok(RecordOutcome::NoSpeech)
     }
 }
 

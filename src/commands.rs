@@ -98,8 +98,14 @@ pub async fn list_microphones() -> Result<Vec<String>, String> {
 pub async fn voice_listen(
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
+    manual: bool,
 ) -> Result<VoiceListenResult, String> {
-    state.inner().voice_listen(&app).await
+    state.inner().voice_listen(&app, manual).await
+}
+
+#[tauri::command]
+pub fn finish_dictation(state: State<'_, Arc<AppState>>) {
+    state.inner().finish_dictation();
 }
 
 #[tauri::command]

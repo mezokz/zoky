@@ -99,9 +99,8 @@ code {
 
 .brand h1 {
   margin: 0;
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
+  font: italic 700 20px/1 "FantasqueSansM Nerd Font Propo", "Fantasque Sans Mono", monospace;
+  letter-spacing: -0.07em;
 }
 
 .sidebar__nav {
@@ -151,6 +150,18 @@ button.nav-item:hover {
   background: var(--color-surface);
   color: var(--color-text);
   box-shadow: inset 0 1px 0 rgb(230 230 230 / 18%);
+}
+
+/* Match the visible strokes despite different padding inside the SVGs. */
+#chat-open .icon,
+#settings-open .icon {
+  width: 20px;
+  height: 20px;
+}
+
+#scenarios-open .icon {
+  width: 22px;
+  height: 22px;
 }
 
 .nav-item--active .icon {
@@ -697,7 +708,8 @@ button:is(.button--primary, .composer__send):focus-visible {
 }
 
 .composer__field {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -706,17 +718,53 @@ button:is(.button--primary, .composer__send):focus-visible {
   padding: 8px 8px 8px 18px;
   border: 1px solid var(--color-border);
   background: var(--color-surface);
-  transition: border-color 160ms var(--ease), transform 360ms var(--spring), box-shadow 160ms var(--ease);
+  transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
   pointer-events: auto;
   background-color: var(--glass);
 }
 
 .composer__field:focus-within {
-  transform: translateY(-2px);
+  border-color: rgb(230 230 230 / 24%);
+}
+
+/* Both modes share the same slots so interrupted transitions can reverse in place. */
+.composer__input,
+.dictation {
+  grid-area: 1 / 1;
+  transition: opacity 140ms ease 45ms, transform 210ms var(--ease);
+}
+
+.composer__input[inert],
+.dictation[inert] {
+  opacity: 0;
+  transition: opacity 75ms ease, transform 160ms ease;
+  transform: translateY(3px);
+}
+
+.composer__field > button {
+  grid-area: 1 / 2;
+  transition: opacity 150ms ease, transform 210ms var(--ease), background-color 160ms ease;
+}
+
+.composer__field > button[inert] {
+  opacity: 0;
+  transform: scale(.78);
+}
+
+.composer__field > button svg {
+  transition: opacity 130ms ease 45ms;
+}
+
+.composer__field > button[inert] svg {
+  opacity: 0;
+  transition: opacity 65ms ease;
+}
+
+.composer__field > button:enabled:active {
+  transform: scale(.94);
 }
 
 .composer__input {
-  flex: 1;
   min-width: 0;
   height: 40px;
   padding: 0;
@@ -736,9 +784,97 @@ button:is(.button--primary, .composer__send):focus-visible {
   outline: none;
 }
 
+.composer__control {
+  display: grid;
+  place-items: center;
+  height: 36px;
+  border: none;
+  border-radius: 50%;
+  color: var(--color-text);
+  background: transparent;
+  cursor: pointer;
+}
+
+.dictation {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 36px;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  height: 40px;
+  margin-left: -10px;
+  color: var(--color-text-secondary);
+  font-size: 14px;
+}
+
+.dictation .composer__control {
+  background: var(--color-hairline);
+}
+
+.composer__control:hover {
+  background: var(--color-border);
+}
+
+#dictation-stop {
+  grid-area: 1 / 3;
+}
+
+#dictation-status {
+  grid-area: 1 / 2 / 2 / 4;
+  justify-self: end;
+  position: relative;
+}
+
+#dictation-status::after {
+  content: "";
+  position: absolute;
+  left: calc(100% + 17px);
+  top: calc(50% - 9px);
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+}
+
+#dictation-status:not([inert])::after {
+  animation: dictation-spin 800ms linear infinite;
+}
+
+@keyframes dictation-spin {
+  to { transform: rotate(1turn); }
+}
+
+#dictation-status,
+#dictation-stop,
+.dictation__wave {
+  transition: opacity 160ms ease;
+}
+
+.dictation [inert] {
+  opacity: 0;
+}
+
+.dictation__wave {
+  grid-area: 1 / 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dictation__wave i {
+  flex: 0 0 3px;
+  border-radius: 2px;
+  height: 3px;
+  background: currentColor;
+  opacity: .55;
+}
+
 .composer__send {
   display: grid;
-  flex: none;
   place-items: center;
   width: 36px;
   height: 36px;
@@ -747,7 +883,6 @@ button:is(.button--primary, .composer__send):focus-visible {
   background: var(--color-text);
   color: #202020;
   cursor: pointer;
-  transition: transform 360ms var(--spring), background-color 160ms var(--ease);
 }
 
 .composer__send .icon {
@@ -757,25 +892,6 @@ button:is(.button--primary, .composer__send):focus-visible {
 
 .composer__send:hover {
   background: #ffffff;
-}
-
-.composer__send:active {
-  transform: scale(0.94);
-}
-
-.composer__send:disabled {
-  background: #626262;
-  color: #b8b8b8;
-  cursor: default;
-  transform: scale(0.86);
-}
-
-.composer__send:disabled:hover {
-  background: #626262;
-}
-
-.composer__send:disabled:active {
-  transform: scale(0.86);
 }
 
 /* Settings */
@@ -1836,6 +1952,8 @@ button.nav-item:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .composer__field * { transition-delay: 0s !important; }
+
   *,
   *::before,
   *::after {
