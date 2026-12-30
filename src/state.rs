@@ -23,6 +23,7 @@ use zoky_app::voice::{CancelToken, RecordOutcome, record_phrase};
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
 use crate::desktop;
+use crate::scenarios::{self, Scenario};
 
 const MAX_CLARIFICATION_MESSAGES: usize = 6;
 
@@ -50,6 +51,13 @@ enum PendingVoiceAction {
     },
 }
 
+struct ScenarioRun {
+    name: String,
+    steps: Vec<String>,
+    next: usize,
+    voice: bool,
+}
+
 pub struct AppState {
     settings: RwLock<Settings>,
     settings_error: Mutex<Option<String>>,
@@ -57,6 +65,9 @@ pub struct AppState {
     server: Mutex<Option<LlamaServer>>,
     lifecycle: AsyncMutex<()>,
     pending_clarification: Mutex<Option<PendingClarification>>,
+    message_turn: AsyncMutex<()>,
+    scenario_path: Result<PathBuf, String>,
+    pending_scenario: Mutex<Option<ScenarioRun>>,
     install_running: AtomicBool,
     install_cancel: AtomicBool,
     install_cancel_notify: Notify,
@@ -68,6 +79,8 @@ pub struct AppState {
     voice_cancel: Mutex<Option<Arc<CancelToken>>>,
     pending_terminal: Mutex<Option<PendingVoiceAction>>,
     playerctl: PathBuf,
+    #[cfg(test)]
+    command_test_config: Option<(String, Settings)>,
 }
 
 impl AppState {
@@ -83,10 +96,14 @@ impl AppState {
             tracing::warn!(error = %error, "failed to migrate legacy model path");
         }
         settings.normalize();
-        Self::with_settings(settings, settings_error)
+        Self::with_settings(settings, settings_error, scenarios::storage_path())
     }
 
-    fn with_settings(settings: Settings, settings_error: Option<String>) -> Self {
+    fn with_settings(
+        settings: Settings,
+        settings_error: Option<String>,
+        scenario_path: Result<PathBuf, String>,
+    ) -> Self {
         let status = initial_status(&settings);
         Self {
             settings: RwLock::new(settings),
@@ -95,6 +112,9 @@ impl AppState {
             server: Mutex::new(None),
             lifecycle: AsyncMutex::new(()),
             pending_clarification: Mutex::new(None),
+            message_turn: AsyncMutex::new(()),
+            scenario_path,
+            pending_scenario: Mutex::new(None),
             install_running: AtomicBool::new(false),
             install_cancel: AtomicBool::new(false),
             install_cancel_notify: Notify::new(),
@@ -106,6 +126,8 @@ impl AppState {
             voice_cancel: Mutex::new(None),
             pending_terminal: Mutex::new(None),
             playerctl: PathBuf::from("playerctl"),
+            #[cfg(test)]
+            command_test_config: None,
         }
     }
 
@@ -479,11 +501,6 @@ impl AppState {
                 previous.cancel();
             }
         }
-        *self
-            .pending_terminal
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-
         let settings = self
             .settings
             .read()
@@ -589,7 +606,7 @@ impl AppState {
     }
 
     /// Микрофон выключен или экран закрыт: запись и ожидание STT прекращаются.
-    pub fn cancel_voice(&self) {
+    pub fn stop_voice_recording(&self) {
         let token = self
             .voice_cancel
             .lock()
@@ -598,14 +615,33 @@ impl AppState {
         if let Some(token) = token {
             token.cancel();
         }
-        *self
-            .pending_terminal
+    }
+
+    pub async fn cancel_voice(&self) {
+        self.stop_voice_recording();
+        let _turn = self.message_turn.lock().await;
+        self.clear_pending_terminal();
+        let mut pending = self
+            .pending_scenario
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.as_ref().is_some_and(|run| run.voice) {
+            *pending = None;
+            self.clear_clarification();
+        }
     }
 
     /// Выполняет ожидающее голосовое действие после нажатия кнопки.
     pub async fn confirm_voice_terminal(&self) -> Result<TurnResult, String> {
+        let _turn = self.message_turn.lock().await;
+        let result = self.execute_confirmed_action()?;
+        if let Some(run) = self.take_pending_scenario() {
+            return Ok(self.run_scenario(run, Some(Ok(result))).await);
+        }
+        Ok(result)
+    }
+
+    fn execute_confirmed_action(&self) -> Result<TurnResult, String> {
         let pending = self
             .pending_terminal
             .lock()
@@ -641,11 +677,48 @@ impl AppState {
         }
     }
 
-    pub fn cancel_voice_terminal(&self) {
+    pub async fn cancel_voice_terminal(&self) -> Option<TurnResult> {
+        let _turn = self.message_turn.lock().await;
+        self.clear_pending_terminal();
+        self.take_pending_scenario().map(|run| {
+            self.clear_clarification();
+            TurnResult {
+                reply: format!("Сценарий «{}» отменён.", run.name),
+                tokens_per_second: None,
+                actions: Vec::new(),
+            }
+        })
+    }
+
+    fn clear_pending_terminal(&self) {
         *self
             .pending_terminal
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    fn clear_clarification(&self) {
+        *self
+            .pending_clarification
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    pub fn list_scenarios(&self) -> Result<Scenario, String> {
+        let path = self.scenario_path.as_ref().map_err(Clone::clone)?;
+        scenarios::load(path)
+    }
+
+    pub fn save_scenario(&self, scenario: Scenario) -> Result<Scenario, String> {
+        let path = self.scenario_path.as_ref().map_err(Clone::clone)?;
+        scenarios::save(path, scenario)
+    }
+
+    fn take_pending_scenario(&self) -> Option<ScenarioRun> {
+        self.pending_scenario
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
     }
 
     pub async fn send_message(
@@ -658,19 +731,149 @@ impl AppState {
         if text.is_empty() {
             return Err("Пустое сообщение".to_owned());
         }
-        *self
-            .pending_terminal
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
+        let _turn = self.message_turn.lock().await;
+        self.clear_pending_terminal();
+        let pending = self.take_pending_scenario();
+        let trigger = scenarios::normalize_trigger(text);
 
+        if pending.is_some() && trigger == "отмена" {
+            self.clear_clarification();
+            return Ok(TurnResult {
+                reply: "Сценарий отменён.".to_owned(),
+                tokens_per_second: None,
+                actions: Vec::new(),
+            });
+        }
+
+        let saved = self.list_scenarios().unwrap_or_else(|error| {
+            tracing::warn!(%error, "не удалось загрузить сценарии");
+            Scenario::default()
+        });
+        if let Some(block) = saved.matching_trigger(&trigger) {
+            self.clear_clarification();
+            let name = saved.names.get(&block.id).unwrap_or(&block.text).clone();
+            let steps = saved
+                .workflows()
+                .map_err(|error| format!("Сценарий «{name}» не запущен. {error}"))?
+                .remove(&block.id)
+                .expect("validated trigger");
+            let run = ScenarioRun {
+                name,
+                steps,
+                next: 0,
+                voice,
+            };
+            return Ok(self.run_scenario(run, None).await);
+        }
+
+        if let Some(mut run) = pending {
+            let awaiting_clarification = self
+                .pending_clarification
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_some();
+            if awaiting_clarification {
+                run.voice |= voice;
+                let result = self.send_command(text, run.voice, true, &mut |_| {}).await;
+                return Ok(self.run_scenario(run, Some(result)).await);
+            }
+        }
+        self.send_command(text, voice, false, &mut on_text).await
+    }
+
+    async fn run_scenario(
+        &self,
+        mut run: ScenarioRun,
+        mut resumed: Option<Result<TurnResult, String>>,
+    ) -> TurnResult {
+        let mut combined = TurnResult {
+            reply: String::new(),
+            tokens_per_second: None,
+            actions: Vec::new(),
+        };
+        loop {
+            let step = &run.steps[run.next];
+            let result = match resumed.take() {
+                Some(result) => result,
+                // Only incoming user messages go through trigger matching.
+                None => self.send_command(step, run.voice, false, &mut |_| {}).await,
+            };
+            let mut result = result.unwrap_or_else(|error| TurnResult {
+                reply: error.clone(),
+                tokens_per_second: None,
+                actions: vec![ActionSummary::failed("scenario", step, error)],
+            });
+            if result.actions.is_empty() {
+                let detail = "Команда не вызвала ни одного действия.";
+                result
+                    .actions
+                    .push(ActionSummary::failed("scenario", step, detail));
+                result.reply = format!("{detail} {}", result.reply.trim());
+            }
+
+            let failure = result.actions.iter().find(|action| !action.ok);
+            if let Some(action) = failure {
+                combined.reply = format!("Не удалось выполнить «{step}». {}", result.reply.trim());
+                if let Some(detail) = action.detail.as_deref()
+                    && !result.reply.contains(detail)
+                {
+                    combined.reply.push_str(&format!(" {detail}"));
+                }
+            }
+            let waiting = asks_for_clarification(&result)
+                || result
+                    .actions
+                    .iter()
+                    .any(|action| action.pending_confirmation);
+            let failed = failure.is_some();
+            if failed {
+                for action in &mut result.actions {
+                    action.pending_confirmation = false;
+                }
+            }
+            combined.actions.append(&mut result.actions);
+            if result.tokens_per_second.is_some() {
+                combined.tokens_per_second = result.tokens_per_second;
+            }
+            if failed {
+                self.clear_clarification();
+                self.clear_pending_terminal();
+                break;
+            }
+            if waiting {
+                *self
+                    .pending_scenario
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(run);
+                combined.reply = result.reply;
+                break;
+            }
+
+            run.next += 1;
+            if run.next == run.steps.len() {
+                combined.reply = "Сценарий выполнен.".to_owned();
+                break;
+            }
+        }
+        combined
+    }
+
+    async fn send_command(
+        &self,
+        text: &str,
+        voice: bool,
+        resuming_scenario: bool,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<TurnResult, String> {
         let previous = self
             .pending_clarification
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
 
+        let mut clarification_request = text;
         let result = if let Some(pending) = previous.as_ref()
-            && !is_explicit_seek_request(text)
+            && (resuming_scenario || !is_explicit_seek_request(text))
         {
             if let Some(options) = pending.close_options.as_ref() {
                 // Уточнение по закрытию приложения разрешаем сразу, без модели:
@@ -678,14 +881,46 @@ impl AppState {
                 if let Some(query) = resolve_clarification_choice(text, options) {
                     let apps = list_installed_apps();
                     Ok(self.close_request_result(&query, text, &apps, pending.history.clone()))
+                } else if resuming_scenario {
+                    *self
+                        .pending_clarification
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(pending.clone());
+                    Ok(clarification_turn(
+                        "Уточните, какое из предложенных приложений закрыть.".to_owned(),
+                    ))
                 } else {
-                    self.send_message_single(text, &[], voice, &mut on_text)
+                    self.send_message_single(text, &[], voice, on_text)
                         .await
                 }
             } else {
                 // Ответ на уточнение: в модель уходит короткий фрагмент диалога.
-                self.send_message_single(text, &pending.history, voice, &mut on_text)
-                    .await
+                let original = &pending.history[0].content;
+                let (original_verb, _) = request_parts(original);
+                let (verb, _) = request_parts(text);
+                let seeking = is_explicit_seek_request(original);
+                let same_action = if seeking {
+                    is_explicit_seek_request(text)
+                } else if open_verb(&original_verb) {
+                    open_verb(&verb)
+                } else {
+                    verb == original_verb
+                };
+                if resuming_scenario
+                    && !same_action
+                    && (clause_starts_with_action(text)
+                        || is_explicit_seek_request(text)
+                        || open_verb(&verb))
+                {
+                    Ok(clarification_turn(
+                        pending.history.last().unwrap().content.clone(),
+                    ))
+                } else if resuming_scenario && seeking && !is_explicit_seek_request(text) {
+                    let request = format!("{original_verb} {text}");
+                    self.send_message_single(&request, &[], voice, on_text).await
+                } else {
+                    self.send_message_single(text, &pending.history, voice, on_text).await
+                }
             }
         } else if let Some(parts) = split_compound_request(text) {
             let mut combined = TurnResult {
@@ -697,7 +932,7 @@ impl AppState {
             for part in parts {
                 on_text("");
                 match self
-                    .send_message_single(part, &[], voice, &mut on_text)
+                    .send_message_single(part, &[], voice, on_text)
                     .await
                 {
                     Ok(mut part_result) => {
@@ -716,6 +951,9 @@ impl AppState {
                             .iter()
                             .any(|action| action.pending_confirmation);
                         combined.actions.append(&mut part_result.actions);
+                        if asked {
+                            clarification_request = part;
+                        }
                         if asked || needs_confirmation {
                             break;
                         }
@@ -728,7 +966,7 @@ impl AppState {
             }
             outcome.map(|()| combined)
         } else {
-            self.send_message_single(text, &[], voice, &mut on_text)
+            self.send_message_single(text, &[], voice, on_text)
                 .await
         };
 
@@ -756,10 +994,12 @@ impl AppState {
                 .is_none();
             if needs_store {
                 let mut history = previous.map(|pending| pending.history).unwrap_or_default();
-                history.push(ChatMessage::user(text));
+                history.push(ChatMessage::user(clarification_request));
                 history.push(ChatMessage::assistant(result.reply.trim().to_owned()));
                 if history.len() > MAX_CLARIFICATION_MESSAGES {
-                    history = history[history.len() - MAX_CLARIFICATION_MESSAGES..].to_vec();
+                    let start = if resuming_scenario { 2 } else { 0 };
+                    let end = start + history.len() - MAX_CLARIFICATION_MESSAGES;
+                    history.drain(start..end);
                 }
                 *self
                     .pending_clarification
@@ -783,6 +1023,7 @@ impl AppState {
     ) -> Result<TurnResult, String> {
         let text = text.trim();
 
+        let (verb, target) = request_parts(text);
         // Явная перемотка — самостоятельный запрос, даже если модель ждала уточнения.
         if is_explicit_seek_request(text) {
             return Ok(match detect_seek_request(text) {
@@ -794,19 +1035,18 @@ impl AppState {
             });
         }
 
-        let base_url = self.ready_base_url()?;
-        let client =
-            LlmClient::new(&base_url, LOCAL_MODEL_ID).map_err(|error| error.to_string())?;
-        let brain = Brain::new(client);
-
         let apps = list_installed_apps();
         // Читаем при каждом запросе: настройка действует сразу после сохранения.
         let settings = Settings::load().unwrap_or_default();
+        #[cfg(test)]
+        let settings = self
+            .command_test_config
+            .as_ref()
+            .map_or(settings, |(_, settings)| settings.clone());
         let file_manager = settings.file_manager.trim();
         let browser = settings.browser.as_str();
         let terminal = settings.terminal.as_str();
 
-        let (verb, target) = request_parts(text);
         if matches!(
             verb.as_str(),
             "открой" | "открыть" | "откройте" | "open" | "запусти" | "запустить" | "launch"
@@ -901,6 +1141,10 @@ impl AppState {
             return Ok(self.seek_result(value));
         }
 
+        let base_url = self.ready_base_url()?;
+        let client =
+            LlmClient::new(&base_url, LOCAL_MODEL_ID).map_err(|error| error.to_string())?;
+        let brain = Brain::new(client);
         let app_context = format!(
             "\nПриложения по умолчанию: файлы/проводник — {}; браузер — {}; терминал — {}. Для открытия и закрытия используй эти названия.",
             if file_manager.is_empty() { desktop::system_file_manager_name(&apps).unwrap_or_else(|| "системный файловый менеджер".to_owned()) } else { application_label(file_manager, &apps) },
@@ -1053,6 +1297,10 @@ impl AppState {
     }
 
     fn ready_base_url(&self) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some((base_url, _)) = &self.command_test_config {
+            return Ok(base_url.clone());
+        }
         match self.checked_status() {
             LlmStatus::Ready { base_url, .. } => Ok(base_url),
             LlmStatus::Installing { .. } => Err("Модель ещё устанавливается".to_owned()),
@@ -1158,7 +1406,7 @@ fn desktop_turn(kind: &str, title: &str, reply: &str, result: Result<(), String>
 }
 
 fn asks_for_clarification(result: &TurnResult) -> bool {
-    result.actions.iter().any(|action| action.type_ == "ask")
+    result.actions.iter().any(|action| action.type_ == "ask" || action.needs_choice)
 }
 
 fn clarification_turn(question: String) -> TurnResult {
@@ -1692,7 +1940,9 @@ const SITES: &[(&str, &str)] = &[
     ("youtube", "youtube.com"),
     ("вк", "vk.com"),
     ("телеграм", "web.telegram.org"),
+    ("telegram", "web.telegram.org"),
     ("дискорд", "discord.com/app"),
+    ("discord", "discord.com/app"),
     ("вконтакте", "vk.com"),
     ("гугл", "google.com"),
     ("яндекс", "ya.ru"),
@@ -1799,7 +2049,12 @@ fn execute_open(
     let lower = target.to_lowercase();
     let exact_site = SITES.iter().find(|(name, _)| *name == lower);
     // У этих сайтов бывает и программа: если она установлена, открываем её.
-    if exact_site.is_none() || matches!(lower.as_str(), "телеграм" | "дискорд") {
+    if exact_site.is_none()
+        || matches!(
+            lower.as_str(),
+            "телеграм" | "telegram" | "дискорд" | "discord"
+        )
+    {
         match similar.as_slice() {
             [only] => return launch(&only.app),
             [first, second, ..] => {
@@ -2342,6 +2597,10 @@ fn split_compound_request(text: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
+fn open_verb(verb: &str) -> bool {
+    matches!(verb, "открой" | "открыть" | "откройте" | "open")
+}
+
 fn clause_starts_with_action(clause: &str) -> bool {
     let lower = clause.trim().to_lowercase();
     let lower = lower
@@ -2751,7 +3010,8 @@ fi
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
         // Модель не запущена. Если запрос попадёт в неё, send_message вернёт ошибку.
-        let mut state = AppState::with_settings(Settings::default(), None);
+        let mut state =
+            AppState::with_settings(Settings::default(), None, Ok(dir.join("scenarios.json")));
         state.playerctl = executable;
         let cases = [
             ("Перемотай на 1,5 минуты", false, "position 90+\n"),
@@ -2794,7 +3054,8 @@ fi
     #[tokio::test]
     async fn seek_reports_playerctl_failure_without_using_the_model() {
         let dir = crate::tests::scratch_dir();
-        let mut state = AppState::with_settings(Settings::default(), None);
+        let mut state =
+            AppState::with_settings(Settings::default(), None, Ok(dir.join("scenarios.json")));
         state.playerctl = dir.join("missing-playerctl");
         let result = state
             .send_message("Перемотай на 90 секунд", false, |_| {})
@@ -2802,6 +3063,350 @@ fi
             .unwrap();
         assert!(!result.actions[0].ok);
         assert!(result.reply.contains("playerctl не установлен"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn install_test_scenario(state: &AppState, actions: &[&str]) {
+        use crate::scenarios::{Block, Connection};
+
+        let blocks = std::iter::once("Сценарий проверки")
+            .chain(actions.iter().copied())
+            .enumerate()
+            .map(|(index, text)| Block {
+                id: index as u32,
+                text: text.to_owned(),
+                x: index as f64 * 24.0,
+                y: 24.0,
+            })
+            .collect();
+        state
+            .save_scenario(Scenario {
+                trigger_block_ids: vec![0],
+                names: Default::default(),
+                blocks,
+                connections: (0..actions.len() as u32)
+                    .map(|from| Connection { from, to: from + 1 })
+                    .collect(),
+            })
+            .unwrap();
+    }
+
+    fn scenario_state(dir: &Path) -> AppState {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut state =
+            AppState::with_settings(Settings::default(), None, Ok(dir.join("scenarios.json")));
+        state.playerctl = dir.join("playerctl");
+        fs::write(
+            &state.playerctl,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
+[ "$*" != 'position 13+' ]
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&state.playerctl, fs::Permissions::from_mode(0o700)).unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn runs_saved_steps_for_text_and_voice_and_stops_on_error() {
+        for voice in [false, true] {
+            let dir = crate::tests::scratch_dir();
+            let state = scenario_state(&dir);
+            install_test_scenario(
+                &state,
+                &[
+                    "Перемотай на 5 секунд",
+                    "Перемотай на 7 секунд",
+                    "Перемотай на 13 секунд",
+                    "Перемотай на 2 секунды",
+                ],
+            );
+            let mut scenario = state.list_scenarios().unwrap();
+            scenario.connections[1].from = 0;
+            state.save_scenario(scenario).unwrap();
+            let result = state
+                .send_message("СЦЕНАРИЙ  проверки.", voice, |_| {})
+                .await
+                .unwrap();
+            assert!(result.reply.contains("Не удалось выполнить"));
+            assert_eq!(
+                result
+                    .actions
+                    .iter()
+                    .map(|action| action.ok)
+                    .collect::<Vec<_>>(),
+                [true, true, false]
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("playerctl.calls")).unwrap(),
+                "position 5+\nposition 7+\nposition 13+\n"
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_a_shared_action_once_after_both_branches_with_trigger_created_last() {
+        use crate::scenarios::Connection;
+
+        let dir = crate::tests::scratch_dir();
+        let state = scenario_state(&dir);
+        install_test_scenario(
+            &state,
+            &["Перемотай на 5 секунд", "Перемотай на 7 секунд", "Перемотай на 2 секунды"],
+        );
+        let mut scenario = state.list_scenarios().unwrap();
+        scenario.blocks.rotate_left(1);
+        scenario.connections = [(0, 2), (0, 1), (2, 3), (1, 3)]
+            .map(|(from, to)| Connection { from, to })
+            .to_vec();
+        let mut other_blocks = scenario.blocks[..2].to_vec();
+        other_blocks[0].id = 4;
+        // This phrase is also the shared action in the first workflow.
+        other_blocks[0].text = "Перемотай на 2 секунды".to_owned();
+        other_blocks[1].id = 5;
+        other_blocks[1].text = "Перемотай на 11 секунд".to_owned();
+        scenario.blocks.extend(other_blocks);
+        scenario.trigger_block_ids.push(4);
+        scenario.connections.push(Connection { from: 4, to: 5 });
+        state.save_scenario(scenario).unwrap();
+
+        let result = state.send_message("Сценарий проверки", true, |_| {}).await.unwrap();
+        assert_eq!(result.reply, "Сценарий выполнен.");
+        assert_eq!(result.actions.len(), 3);
+        assert_eq!(
+            fs::read_to_string(dir.join("playerctl.calls")).unwrap(),
+            "position 7+\nposition 5+\nposition 2+\n",
+        );
+        fs::write(dir.join("playerctl.calls"), "").unwrap();
+        let other = state
+            .send_message("Перемотай  на 2 секунды!", false, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(other.reply, "Сценарий выполнен.");
+        assert_eq!(other.actions.len(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("playerctl.calls")).unwrap(),
+            "position 11+\n",
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_waits_for_clarification_and_does_not_run_later_steps_early() {
+        let dir = crate::tests::scratch_dir();
+        let state = scenario_state(&dir);
+        install_test_scenario(&state, &["Перемотай", "Перемотай на 7 секунд"]);
+        let log = dir.join("playerctl.calls");
+        let result = state
+            .send_message("Сценарий проверки", false, |_| {})
+            .await
+            .unwrap();
+        assert!(asks_for_clarification(&result));
+        assert!(!log.exists());
+        let result = state
+            .send_message("На 5 секунд", false, |_| {})
+            .await
+            .unwrap();
+        assert!(result.reply.contains("Сценарий выполнен."));
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "position 5+\nposition 7+\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retains_existing_voice_confirmation_checks_in_scenarios() {
+        let dir = crate::tests::scratch_dir();
+        let state = scenario_state(&dir);
+        install_test_scenario(
+            &state,
+            &[
+                "Создай папку ../недопустимое-имя и открой её",
+                "Перемотай на 7 секунд",
+            ],
+        );
+        let log = dir.join("playerctl.calls");
+        for cancel in [true, false] {
+            let result = state
+                .send_message("Сценарий проверки", true, |_| {})
+                .await
+                .unwrap();
+            assert!(result.actions[0].pending_confirmation);
+            assert!(!log.exists());
+            let result = if cancel {
+                state.cancel_voice_terminal().await.unwrap()
+            } else {
+                state.confirm_voice_terminal().await.unwrap()
+            };
+            assert!(result.reply.contains(if cancel {
+                "отменён"
+            } else {
+                "Не удалось выполнить"
+            }));
+            assert!(!log.exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Serve llama-server's streaming and token-count endpoints without a model file.
+    async fn stub_model(
+        state: &mut AppState,
+        turns: Vec<(&'static str, serde_json::Value)>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.command_test_config = Some((
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            Settings {
+                browser: "true".to_owned(),
+                file_manager: "/bin/true".to_owned(),
+                ..Settings::default()
+            },
+        ));
+        tokio::spawn(async move {
+            for (expected, answer) in turns {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /v1/chat/completions "));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let users = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .map(|message| message["content"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(users, [expected]);
+
+                let delta = serde_json::json!({"choices":[{"delta":{"content":answer.to_string()}}]});
+                let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request_line = String::new();
+                let mut reader = BufReader::new(&mut stream);
+                reader.read_line(&mut request_line).await.unwrap();
+                assert!(request_line.starts_with("POST /tokenize "));
+                while request_line != "\r\n" {
+                    request_line.clear();
+                    assert_ne!(reader.read_line(&mut request_line).await.unwrap(), 0);
+                }
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn natural_language_actions_use_the_same_model_and_executors_as_chat() {
+        use serde_json::json;
+
+        let dir = crate::tests::scratch_dir();
+        let mut state = scenario_state(&dir);
+        let commands = ["ютуб про еду", "открыть домашнюю папку"];
+        let model_turns = [
+            (commands[0], json!({"action":"search_youtube","query":"еда"})),
+            (commands[1], json!({"action":"open","target":"домашняя"})),
+        ];
+        let turns = model_turns.iter().cycle().take(4).cloned().collect();
+        let model = stub_model(&mut state, turns).await;
+        install_test_scenario(&state, &commands);
+        let mut graph = state.list_scenarios().unwrap();
+        graph.blocks[0].text = "Вкусный режим".to_owned();
+        state.save_scenario(graph).unwrap();
+
+        let mut chat_actions = Vec::new();
+        for command in commands {
+            let result = state.send_message(command, false, |_| {}).await.unwrap();
+            chat_actions.extend(result.actions);
+        }
+        let scenario = state
+            .send_message("ВКУСНЫЙ режим!", true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(scenario.reply, "Сценарий выполнен.");
+        assert_eq!(chat_actions.len(), 2);
+        assert!(chat_actions.iter().all(|action| action.ok));
+        assert_eq!(chat_actions[0].type_, "search_youtube");
+        assert_eq!(chat_actions[1].type_, "open_path");
+        assert_eq!(
+            serde_json::to_value(scenario.actions).unwrap(),
+            json!(chat_actions)
+        );
+        model.await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn allows_compound_action_text_through_the_shared_command_pipeline() {
+        let dir = crate::tests::scratch_dir();
+        let state = scenario_state(&dir);
+        install_test_scenario(&state, &["Перемотай на 5 секунд и перемотай на 7 секунд"]);
+        let result = state.send_message("Сценарий проверки", false, |_| {}).await.unwrap();
+        assert_eq!(result.reply, "Сценарий выполнен.");
+        assert_eq!(
+            fs::read_to_string(dir.join("playerctl.calls")).unwrap(),
+            "position 5+\nposition 7+\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn continues_with_the_next_step_after_a_successful_confirmation() {
+        use serde_json::json;
+
+        let dir = crate::tests::scratch_dir();
+        let mut state = scenario_state(&dir);
+        let command = "Запусти команду true";
+        install_test_scenario(&state, &[command, "Перемотай на 7 секунд"]);
+        let model = stub_model(
+            &mut state,
+            vec![(command, json!({"action":"terminal","command":"true"}))],
+        )
+        .await;
+
+        let waiting = state
+            .send_message("Сценарий проверки", true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(waiting.actions.len(), 1);
+        assert!(waiting.actions[0].pending_confirmation);
+        let log = dir.join("playerctl.calls");
+        assert!(!log.exists());
+        let result = state.confirm_voice_terminal().await.unwrap();
+        assert_eq!(result.actions.len(), 2);
+        assert!(result.actions.iter().all(|action| action.ok));
+        assert_eq!(result.reply, "Сценарий выполнен.");
+        assert_eq!(fs::read_to_string(log).unwrap(), "position 7+\n");
+        assert!(state.confirm_voice_terminal().await.is_err());
+        model.await.unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

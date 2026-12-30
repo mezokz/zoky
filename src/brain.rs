@@ -24,6 +24,8 @@ final (text) - разговор и всё остальное
 
 "запусти яндекс музыку" -> {"action":"open","target":"яндекс музыка"}
 "включи на ютубе лофи" -> {"action":"search_youtube","query":"лофи"}
+"ютуб про еду" -> {"action":"search_youtube","query":"еда"}
+"открыть загрузки" -> {"action":"open","target":"загрузки"}
 "сделай музыку потише" -> {"action":"volume","query":"-10"}
 "выключи музыку" -> {"action":"media","query":"pause"}
 "промотай трек на 20 секунд" -> {"action":"media","query":"+20"}
@@ -122,6 +124,7 @@ fn allowed_actions(request: &str) -> &'static [&'static str] {
         return REPLY;
     }
     match verb.as_str() {
+        "ютуб" | "youtube" => &["search_youtube", "ask", "final"],
         "открой" | "открыть" | "откройте" | "зайди" | "перейди" | "open" => {
             &["open", "search_google", "search_youtube", "ask", "final"]
         }
@@ -1189,6 +1192,10 @@ mod tests {
     async fn explicit_search_and_shell_requests_keep_their_own_tools() {
         assert!(turn_actions("Выполни команду ls", &[]).contains(&"terminal"));
         assert!(!turn_actions("Открой терминал", &[]).contains(&"terminal"));
+        assert_eq!(
+            turn_actions("ютуб про еду", &[]),
+            ["search_youtube", "ask", "final"]
+        );
         let request = "Найди в Google проект ZOKY";
         let brain = Brain::new(LlmClient::new("http://127.0.0.1:1/v1", "stub").unwrap());
         let result = brain
