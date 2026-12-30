@@ -152,7 +152,7 @@ function updateChatState() {
   const messages = hasMessages();
   const needsModel = statusKind === "not_configured" || statusKind === "model_missing";
   const modelBusy = statusKind === "starting" || statusKind === "installing";
-  const showSetup = needsModel && !messages && !setupDismissed;
+  const showSetup = needsModel && !setupDismissed;
   const showDismissed = needsModel && !messages && setupDismissed;
   const centered = !messages && statusKind !== "ready";
 
@@ -207,10 +207,10 @@ function applyStatus(status) {
   const rate = status.tokens_per_second;
   if (Number.isFinite(rate)) {
     statusRate.hidden = false;
-    statusRate.textContent = `${Math.round(rate)} ток/s`;
+    statusRate.textContent = `${Math.round(rate)} ток/с`;
   } else {
-    statusRate.hidden = true;
-    statusRate.textContent = "";
+    statusRate.hidden = false;
+    statusRate.textContent = "— ток/с";
   }
   errorDetail.textContent = statusDetail;
 
