@@ -31,7 +31,7 @@ fn find_executable(name: &str) -> Option<PathBuf> {
     find_executable_in(name, &path)
 }
 
-fn find_executable_in(name: &str, path: &OsStr) -> Option<PathBuf> {
+pub(crate) fn find_executable_in(name: &str, path: &OsStr) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let cwd = env::current_dir().ok();
@@ -51,15 +51,37 @@ fn find_executable_in(name: &str, path: &OsStr) -> Option<PathBuf> {
 }
 
 pub fn launch_terminal() -> Result<(), String> {
-    launch_terminal_with(find_executable, |path| {
+    launch_terminal_with("", find_executable, |path| {
         spawn(Command::new(path), "терминал")
     })
 }
 
+pub fn terminal_path(name: &str) -> Result<PathBuf, String> {
+    terminal_path_with(name, find_executable)
+}
+
+fn terminal_path_with(
+    name: &str,
+    find: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    executable_path_with(name, "терминала", find)
+}
+
+pub fn launch_configured_terminal(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return launch_terminal();
+    }
+    spawn(Command::new(terminal_path(name)?), name)
+}
+
 fn launch_terminal_with(
+    configured: &str,
     find: impl Fn(&str) -> Option<PathBuf>,
     mut launch: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    if !configured.is_empty() {
+        return launch(&executable_path_with(configured, "терминала", &find)?);
+    }
     let mut error = None;
     for name in TERMINALS {
         if let Some(path) = find(name) {
@@ -98,6 +120,21 @@ fn browser_path_with(
 
 pub fn browser_path(name: &str) -> Result<PathBuf, String> {
     browser_path_with(name, find_executable)
+}
+
+fn executable_path_with(
+    name: &str,
+    kind: &str,
+    find: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        || matches!(name, "." | "..")
+    {
+        return Err(format!("Укажите имя исполняемого файла {kind} без пути и аргументов."));
+    }
+    find(name).ok_or_else(|| format!("Исполняемый файл {kind} «{name}» не найден в PATH. Проверьте имя и установку."))
 }
 
 pub fn open_with_system(target: &str) -> Result<(), String> {
@@ -150,6 +187,49 @@ fn system_browser(apps: &[InstalledApp]) -> Option<&InstalledApp> {
     let id = String::from_utf8_lossy(&output.stdout);
     apps.iter()
         .find(|app| app.desktop_file.file_name() == Some(OsStr::new(id.trim())))
+}
+
+pub fn system_browser_name(apps: &[InstalledApp]) -> Option<String> {
+    system_browser(apps).map(|app| app.name.clone())
+}
+
+pub fn system_file_manager_name(apps: &[InstalledApp]) -> Option<String> {
+    let output = Command::new("xdg-mime")
+        .args(["query", "default", "inode/directory"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&output.stdout);
+    apps.iter()
+        .find(|app| app.desktop_file.file_name() == Some(OsStr::new(id.trim())))
+        .map(|app| app.name.clone())
+}
+
+pub fn automatic_terminal_name(find: impl Fn(&str) -> Option<PathBuf>) -> Option<String> {
+    TERMINALS.iter().find(|name| find(name).is_some()).map(|name| {
+        match *name {
+            "konsole" => "Konsole",
+            "xfce4-terminal" => "Xfce Terminal",
+            "gnome-terminal" => "GNOME Terminal",
+            "qterminal" => "QTerminal",
+            "mate-terminal" => "MATE Terminal",
+            "lxterminal" => "LXTerminal",
+            "xterm" => "XTerm",
+            "kitty" => "kitty",
+            "alacritty" => "Alacritty",
+            _ => "системный терминал",
+        }
+        .to_owned()
+    })
+}
+
+pub fn automatic_terminal_command() -> Option<String> {
+    TERMINALS
+        .iter()
+        .find(|name| find_executable(name).is_some())
+        .map(|name| (*name).to_owned())
 }
 
 fn tabs_command<'a>(
@@ -288,7 +368,7 @@ mod tests {
             _ => None,
         };
         let mut tried = Vec::new();
-        launch_terminal_with(find, |path| {
+        launch_terminal_with("", find, |path| {
             tried.push(path.to_path_buf());
             if path.ends_with("x-terminal-emulator") {
                 Err("broken alternative".to_owned())
@@ -304,7 +384,7 @@ mod tests {
                 Path::new("/mock/xfce4-terminal")
             ]
         );
-        assert!(launch_terminal_with(|_| None, |_| panic!("unexpected launch")).is_err());
+        assert!(launch_terminal_with("", |_| None, |_| panic!("unexpected launch")).is_err());
     }
 
     #[test]
@@ -415,6 +495,23 @@ mod tests {
             assert!(
                 browser_path_with(input, |_| panic!("invalid name reached PATH lookup")).is_err()
             );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn terminal_setting_requires_an_executable_name_in_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::tests::scratch_dir();
+        let terminal = dir.join("konsole");
+        fs::write(&terminal, b"stub").unwrap();
+        let resolve = |name| terminal_path_with(name, |name| find_executable_in(name, dir.as_os_str()));
+        assert!(resolve("konsole").unwrap_err().contains("не найден в PATH"));
+        fs::set_permissions(&terminal, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve("konsole").unwrap(), terminal);
+        for input in ["konsole --new-tab", "konsole;true", "/usr/bin/konsole"] {
+            assert!(terminal_path_with(input, |_| panic!("invalid name reached PATH lookup")).is_err());
         }
         let _ = fs::remove_dir_all(dir);
     }

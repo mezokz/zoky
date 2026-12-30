@@ -21,6 +21,8 @@ pub struct Settings {
     pub file_manager: String,
     /// Имя браузера в PATH. Пустое поле оставляет системный браузер.
     pub browser: String,
+    /// Имя терминала в PATH. Пустое поле включает автоматический выбор.
+    pub terminal: String,
     /// Источник PulseAudio/PipeWire; пусто — системный по умолчанию.
     pub microphone: String,
     /// Путь к модели STT; пусто — стандартная модель в `~/zoky/models`.
@@ -33,6 +35,7 @@ impl Default for Settings {
         Self {
             file_manager: String::new(),
             browser: String::new(),
+            terminal: String::new(),
             microphone: String::new(),
             stt_model_path: default_stt_model_path()
                 .map(|path| path.to_string_lossy().into_owned())
@@ -84,6 +87,7 @@ impl Settings {
 
     pub fn normalize(&mut self) {
         self.browser = self.browser.trim().to_owned();
+        self.terminal = self.terminal.trim().to_owned();
         if self.stt_model_path.trim().is_empty()
             && let Ok(path) = default_stt_model_path()
         {
@@ -394,10 +398,15 @@ mod tests {
         let mut settings: Settings = toml::from_str(legacy).unwrap();
         assert!(settings.browser.is_empty());
         settings.browser = "mullvad-browser".to_owned();
+        settings.terminal = "konsole".to_owned();
         let serialized = toml::to_string(&settings).unwrap();
         assert_eq!(
             toml::from_str::<Settings>(&serialized).unwrap().browser,
             "mullvad-browser"
+        );
+        assert_eq!(
+            toml::from_str::<Settings>(&serialized).unwrap().terminal,
+            "konsole"
         );
     }
 

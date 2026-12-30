@@ -804,6 +804,7 @@ impl AppState {
         let settings = Settings::load().unwrap_or_default();
         let file_manager = settings.file_manager.trim();
         let browser = settings.browser.as_str();
+        let terminal = settings.terminal.as_str();
 
         let (verb, target) = request_parts(text);
         if matches!(
@@ -815,7 +816,7 @@ impl AppState {
                     "run_command",
                     "Терминал",
                     "Терминал открыт.",
-                    desktop::launch_terminal(),
+                    desktop::launch_configured_terminal(terminal),
                 ));
             }
             if desktop::is_browser(target) {
@@ -881,6 +882,14 @@ impl AppState {
                     "Уточните, какое приложение закрыть.".to_owned(),
                 ));
             }
+            if let Some(target) = default_close_target(&query, &settings, &apps) {
+                let Some(target) = target else {
+                    return Ok(clarification_turn(
+                        "Не удалось определить приложение по умолчанию. Уточните его название.".to_owned(),
+                    ));
+                };
+                return Ok(self.close_request_result(&target, text, &apps, Vec::new()));
+            }
             return Ok(self.close_request_result(&query, text, &apps, Vec::new()));
         }
 
@@ -892,12 +901,28 @@ impl AppState {
             return Ok(self.seek_result(value));
         }
 
-        let context = (!history.is_empty())
-            .then_some("Пользователь отвечает на твой вопрос. Выполни исходный запрос.");
+        let app_context = format!(
+            "\nПриложения по умолчанию: файлы/проводник — {}; браузер — {}; терминал — {}. Для открытия и закрытия используй эти названия.",
+            if file_manager.is_empty() { desktop::system_file_manager_name(&apps).unwrap_or_else(|| "системный файловый менеджер".to_owned()) } else { application_label(file_manager, &apps) },
+            if browser.is_empty() { desktop::system_browser_name(&apps).unwrap_or_else(|| "системный браузер".to_owned()) } else { application_label(browser, &apps) },
+            if terminal.is_empty() {
+                desktop::automatic_terminal_name(|name| {
+                    let path = std::env::var_os("PATH")?;
+                    desktop::find_executable_in(name, &path)
+                }).unwrap_or_else(|| "не обнаружен".to_owned())
+            } else { application_label(terminal, &apps) }
+        );
+        let context = if history.is_empty() {
+            app_context
+        } else {
+            format!(
+                "Пользователь отвечает на твой вопрос. Выполни исходный запрос.{app_context}"
+            )
+        };
 
         let mut execute_action = |action: &AgentAction| -> Result<ActionSummary, String> {
             match action.normalized_kind().as_str() {
-                "open" => execute_open(action, &apps, file_manager, browser),
+                "open" => execute_open(action, &apps, file_manager, browser, terminal),
                 "time" => current_time(),
                 "volume" => set_volume(action),
                 "media" => {
@@ -932,7 +957,7 @@ impl AppState {
         };
 
         let result = brain
-            .handle(text, history, context, &mut execute_action, on_text)
+            .handle(text, history, Some(&context), &mut execute_action, on_text)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -1050,6 +1075,9 @@ impl AppState {
         settings.normalize();
         if !settings.browser.is_empty() {
             desktop::browser_path(&settings.browser)?;
+        }
+        if !settings.terminal.is_empty() {
+            desktop::terminal_path(&settings.terminal)?;
         }
         let (stt_changed, local_changed) = {
             let current = self
@@ -1676,11 +1704,47 @@ const SITES: &[(&str, &str)] = &[
 
 /// Один инструмент для всего, что можно открыть. Порядок: путь,
 /// приложение с точным именем, известный сайт, адрес, похожее приложение, поиск.
+fn default_close_target(
+    query: &str,
+    settings: &Settings,
+    apps: &[InstalledApp],
+) -> Option<Option<String>> {
+    let target = if desktop::is_browser(query) {
+        if settings.browser.trim().is_empty() {
+            desktop::system_browser_name(apps)
+        } else {
+            Some(settings.browser.trim().to_owned())
+        }
+    } else if desktop::is_terminal(query) {
+        if settings.terminal.trim().is_empty() {
+            desktop::automatic_terminal_command()
+        } else {
+            Some(settings.terminal.trim().to_owned())
+        }
+    } else if matches!(query.trim().to_lowercase().as_str(), "проводник" | "файлы") {
+        if settings.file_manager.trim().is_empty() {
+            desktop::system_file_manager_name(apps)
+        } else {
+            Some(settings.file_manager.trim().to_owned())
+        }
+    } else {
+        return None;
+    };
+    Some(target.map(|target| application_label(&target, apps)))
+}
+
+fn application_label(name: &str, apps: &[InstalledApp]) -> String {
+    find_exact_app(name, apps)
+        .map(|app| app.name)
+        .unwrap_or_else(|| name.to_owned())
+}
+
 fn execute_open(
     action: &AgentAction,
     apps: &[InstalledApp],
     file_manager: &str,
     browser: &str,
+    terminal: &str,
 ) -> Result<ActionSummary, String> {
     let target = action
         .target()
@@ -1689,7 +1753,7 @@ fn execute_open(
         .ok_or_else(|| "Не указано, что открыть.".to_owned())?;
 
     if desktop::is_terminal(target) {
-        desktop::launch_terminal()?;
+        desktop::launch_configured_terminal(terminal)?;
         return Ok(ActionSummary::run_command("Терминал", None));
     }
     if desktop::is_browser(target) {
@@ -2554,6 +2618,79 @@ mod tests {
             resolve_clarification_choice("да", &options).as_deref(),
             Some("Firefox")
         );
+    }
+
+    #[test]
+    fn generic_close_requests_resolve_to_configured_default_apps() {
+        let apps = [
+            InstalledApp {
+                name: "Firefox".to_owned(),
+                aliases: Vec::new(),
+                command: "firefox".to_owned(),
+                description: None,
+                keywords: Vec::new(),
+                exec: vec!["firefox".to_owned()],
+                desktop_file: PathBuf::from("firefox.desktop"),
+            },
+            InstalledApp {
+                name: "Dolphin".to_owned(),
+                aliases: Vec::new(),
+                command: "dolphin".to_owned(),
+                description: None,
+                keywords: Vec::new(),
+                exec: vec!["dolphin".to_owned()],
+                desktop_file: PathBuf::from("org.kde.dolphin.desktop"),
+            },
+            InstalledApp {
+                name: "Konsole".to_owned(),
+                aliases: Vec::new(),
+                command: "konsole".to_owned(),
+                description: None,
+                keywords: Vec::new(),
+                exec: vec!["konsole".to_owned()],
+                desktop_file: PathBuf::from("org.kde.konsole.desktop"),
+            },
+        ];
+        let settings = Settings {
+            browser: "firefox".to_owned(),
+            file_manager: "dolphin".to_owned(),
+            terminal: "konsole".to_owned(),
+            ..Settings::default()
+        };
+
+        for (request, expected) in [
+            ("браузер", "Firefox"),
+            ("проводник", "Dolphin"),
+            ("файлы", "Dolphin"),
+            ("терминал", "Konsole"),
+        ] {
+            assert_eq!(
+                default_close_target(request, &settings, &apps).flatten().as_deref(),
+                Some(expected),
+                "request: {request}"
+            );
+        }
+        for (request, alias) in [
+            ("закрой браузер", "браузер"),
+            ("закрой проводник", "проводник"),
+            ("закрой файлы", "файлы"),
+            ("закрой терминал", "терминал"),
+        ] {
+            let query = detect_close_app_request(request).expect("direct close request");
+            assert_eq!(
+                default_close_target(&query, &settings, &apps).flatten().as_deref(),
+                default_close_target(alias, &settings, &apps).flatten().as_deref(),
+                "request: {request}"
+            );
+        }
+        assert!(default_close_target("Firefox", &settings, &apps).is_none());
+    }
+
+    #[test]
+    fn generic_close_requests_ask_when_default_app_cannot_be_resolved() {
+        let settings = Settings::default();
+        assert_eq!(default_close_target("браузер", &settings, &[]), Some(None));
+        assert_eq!(default_close_target("проводник", &settings, &[]), Some(None));
     }
 
     #[test]

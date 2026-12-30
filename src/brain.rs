@@ -313,6 +313,7 @@ impl Brain {
                 "{\"action\":\"ask\",\"text\":\"вопрос\"}."
             )
             .to_owned()
+                + context.unwrap_or_default()
         } else {
             Self::system_prompt(context)
         };

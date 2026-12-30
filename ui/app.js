@@ -46,6 +46,7 @@ const gpuLayersInput = document.getElementById("gpu-layers");
 const contextSizeInput = document.getElementById("context-size");
 const fileManagerInput = document.getElementById("file-manager");
 const browserInput = document.getElementById("browser");
+const terminalInput = document.getElementById("terminal");
 const microphoneInput = document.getElementById("microphone");
 const sttModelPathInput = document.getElementById("stt-model-path");
 const sttModelBrowseButton = document.getElementById("stt-model-browse");
@@ -392,6 +393,7 @@ function fillSettings(view) {
   contextSizeInput.value = settings.local.context_size;
   fileManagerInput.value = settings.file_manager || "";
   browserInput.value = settings.browser || "";
+  terminalInput.value = settings.terminal || "";
   const microphone = settings.microphone || "";
   if (
     microphone &&
@@ -695,6 +697,7 @@ async function saveSettings(event) {
   const settings = {
     file_manager: fileManagerInput.value.trim(),
     browser: browserInput.value.trim(),
+    terminal: terminalInput.value.trim(),
     microphone: microphoneInput.value,
     stt_model_path: sttModelPathInput.value.trim(),
     local: {
