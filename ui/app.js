@@ -45,6 +45,8 @@ const updateAppButton = document.getElementById("update-app");
 const gpuLayersInput = document.getElementById("gpu-layers");
 const contextSizeInput = document.getElementById("context-size");
 const fileManagerInput = document.getElementById("file-manager");
+const browserInput = document.getElementById("browser");
+const terminalInput = document.getElementById("terminal");
 const microphoneInput = document.getElementById("microphone");
 const sttModelPathInput = document.getElementById("stt-model-path");
 const sttModelBrowseButton = document.getElementById("stt-model-browse");
@@ -151,7 +153,7 @@ function updateChatState() {
   const messages = hasMessages();
   const needsModel = statusKind === "not_configured" || statusKind === "model_missing";
   const modelBusy = statusKind === "starting" || statusKind === "installing";
-  const showSetup = needsModel && !messages && !setupDismissed;
+  const showSetup = needsModel && !setupDismissed;
   const showDismissed = needsModel && !messages && setupDismissed;
   const centered = !messages && statusKind !== "ready";
 
@@ -196,19 +198,20 @@ function setBusy(value) {
 }
 
 function applyStatus(status) {
+  const previousKind = statusKind;
   statusKind = status.kind;
   statusMessage = status.message;
   statusDetail = status.detail ?? "";
   statusElement.dataset.kind = status.kind;
   statusText.textContent = statusMessage;
 
-  const rate = Number(status.tokens_per_second);
+  const rate = status.tokens_per_second;
   if (Number.isFinite(rate)) {
     statusRate.hidden = false;
-    statusRate.textContent = `${Math.round(rate)} ток/s`;
+    statusRate.textContent = `${Math.round(rate)} ток/с`;
   } else {
-    statusRate.hidden = true;
-    statusRate.textContent = "";
+    statusRate.hidden = false;
+    statusRate.textContent = "— ток/с";
   }
   errorDetail.textContent = statusDetail;
 
@@ -233,6 +236,7 @@ function applyStatus(status) {
   updateChatState();
   if (
     statusKind === "ready" &&
+    previousKind !== "ready" &&
     !busy &&
     !voiceOpen &&
     !settingsDialog.open &&
@@ -257,7 +261,7 @@ async function refreshStatus() {
   try {
     const status = await invoke("llm_status");
     applyStatus(status);
-    if (status.kind === "starting" || status.kind === "installing") {
+    if (["starting", "installing", "ready"].includes(status.kind)) {
       scheduleStatusPoll();
     }
   } catch (error) {
@@ -388,6 +392,8 @@ function fillSettings(view) {
   gpuLayersInput.value = settings.local.gpu_layers;
   contextSizeInput.value = settings.local.context_size;
   fileManagerInput.value = settings.file_manager || "";
+  browserInput.value = settings.browser || "";
+  terminalInput.value = settings.terminal || "";
   const microphone = settings.microphone || "";
   if (
     microphone &&
@@ -520,6 +526,7 @@ const ACTION_META = {
   find_apps: { label: "Поиск приложения", icon: "⌕" },
   terminal: { label: "Терминал", icon: ">_" },
   open_path: { label: "Открыть путь", icon: "↗" },
+  browser_tabs: { label: "Новые вкладки", icon: "↗" },
   open_url: { label: "Открыть ссылку", icon: "↗" },
   list_apps: { label: "Приложения", icon: "☰" },
   search: { label: "Поиск в сети", icon: "⌕" },
@@ -689,6 +696,8 @@ async function saveSettings(event) {
 
   const settings = {
     file_manager: fileManagerInput.value.trim(),
+    browser: browserInput.value.trim(),
+    terminal: terminalInput.value.trim(),
     microphone: microphoneInput.value,
     stt_model_path: sttModelPathInput.value.trim(),
     local: {

@@ -127,14 +127,14 @@ impl LlamaServer {
     /// Checks that the server process is still running, reaping it if it has exited.
     pub fn check_alive(&mut self) -> Result<(), ServerError> {
         let Some(process) = self.child.as_mut() else {
-            return Ok(());
+            return Err(ServerError::Stopped("процесс уже завершён".to_owned()));
         };
         match process.try_wait() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
                 let details = exit_details(status, &self.stderr_tail);
                 self.child.take();
-                Err(ServerError::Exited(details))
+                Err(ServerError::Stopped(details))
             }
             Err(error) => Err(ServerError::Health(error.to_string())),
         }
@@ -370,6 +370,8 @@ pub enum ServerError {
     Spawn(String),
     #[error("llama-server завершился до готовности: {0}")]
     Exited(String),
+    #[error("llama-server завершился после запуска: {0}")]
+    Stopped(String),
     #[error("локальная модель не загрузилась за {0} с")]
     Timeout(u64),
     #[error("не удалось проверить готовность llama-server: {0}")]
@@ -378,7 +380,20 @@ pub enum ServerError {
 
 #[cfg(test)]
 mod tests {
-    use super::device_section_has_entries;
+    use super::*;
+
+    #[test]
+    fn reports_exit_of_a_previously_ready_process() {
+        let mut child = Command::new("false").spawn().unwrap();
+        assert!(!child.wait().unwrap().success());
+        let mut server = LlamaServer {
+            child: Some(child),
+            base_url: "stub".to_owned(),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+        };
+        assert!(matches!(server.check_alive(), Err(ServerError::Stopped(_))));
+        assert!(server.child.is_none());
+    }
 
     #[test]
     fn none_placeholder_is_not_a_device() {
