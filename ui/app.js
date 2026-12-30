@@ -48,11 +48,16 @@ const fileManagerInput = document.getElementById("file-manager");
 const browserInput = document.getElementById("browser");
 const terminalInput = document.getElementById("terminal");
 const microphoneInput = document.getElementById("microphone");
+const micPicker = document.getElementById("mic-picker");
+const micOptions = document.getElementById("mic-options");
+let microphoneNames = [];
 const sttModelPathInput = document.getElementById("stt-model-path");
 const sttModelBrowseButton = document.getElementById("stt-model-browse");
 
 const chatOpenButton = document.getElementById("chat-open");
 const voiceOpenButton = document.getElementById("voice-open");
+const scenariosOpenButton = document.getElementById("scenarios-open");
+const scenariosSection = document.getElementById("scenarios");
 const voiceSection = document.getElementById("voice");
 const voiceStage = document.getElementById("voice-stage");
 const voiceOrb = document.getElementById("voice-orb");
@@ -87,6 +92,8 @@ let statusPollTimer = null;
 let typingIndicator = null;
 let closeTimer = null;
 let voiceOpen = false;
+let voiceMuted = false;
+let scenarioEditor;
 let voiceLoopId = 0;
 let voiceLoopRunning = false;
 let voicePendingTerminal = false;
@@ -99,7 +106,8 @@ let voiceLevelUnlisten = null;
 let streamingBody = null;
 let streamingActive = false;
 let voiceCloseTimer = null;
-const VOICE_EXIT_MS = 200;
+let scenariosCloseTimer = null;
+const WORKSPACE_EXIT_MS = 200;
 
 const LIST_CLOSED = {
   height: "0px",
@@ -394,14 +402,7 @@ function fillSettings(view) {
   fileManagerInput.value = settings.file_manager || "";
   browserInput.value = settings.browser || "";
   terminalInput.value = settings.terminal || "";
-  const microphone = settings.microphone || "";
-  if (
-    microphone &&
-    !Array.from(microphoneInput.options).some((option) => option.value === microphone)
-  ) {
-    microphoneInput.add(new Option(microphone, microphone));
-  }
-  microphoneInput.value = microphone;
+  selectMicrophone(settings.microphone || "");
   sttModelPathInput.value = settings.stt_model_path || "";
   renderSettingsError(view.settings_error);
 }
@@ -416,15 +417,87 @@ async function loadMicrophones() {
   } catch (error) {
     console.warn("failed to list microphones", error);
   }
+  microphoneNames = microphones;
+}
+
+function selectMicrophone(name) {
+  microphoneInput.value = name;
+  microphoneInput.textContent = name || "Системный";
+  microphoneInput.title = microphoneInput.textContent;
+}
+
+function closeMicOptions() {
+  micOptions.inert = true;
+  microphoneInput.setAttribute("aria-expanded", "false");
+}
+
+function positionMicOptions() {
+  if (micOptions.inert) return;
+  const bounds = micPicker.closest(".settings__scroll").getBoundingClientRect();
+  const field = microphoneInput.getBoundingClientRect();
+  const above = field.top - bounds.top - 12;
+  const below = bounds.bottom - field.bottom - 12;
+  const upward = below < Math.min(200, micOptions.scrollHeight) && above > below;
+  micOptions.classList.toggle("opens-up", upward);
+  micOptions.style.maxHeight = `${Math.max(0, Math.min(200, upward ? above : below))}px`;
+}
+
+function openMicOptions() {
   const current = microphoneInput.value;
-  microphoneInput.replaceChildren(new Option("Системный", ""));
-  microphones.forEach((name) => {
-    microphoneInput.add(new Option(name, name));
-  });
-  if (current && !microphones.includes(current)) {
-    microphoneInput.add(new Option(current, current));
+  const names = new Set(["", ...microphoneNames, current]);
+  micOptions.replaceChildren();
+  for (const name of names) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.tabIndex = -1;
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(name === current));
+    option.textContent = name || "Системный";
+    option.addEventListener("click", () => {
+      selectMicrophone(name);
+      closeMicOptions();
+      microphoneInput.focus();
+    });
+    micOptions.append(option);
   }
-  microphoneInput.value = current || "";
+  micOptions.inert = false;
+  microphoneInput.setAttribute("aria-expanded", "true");
+  positionMicOptions();
+  const selected = micOptions.querySelector('[aria-selected="true"]');
+  selected.focus({ preventScroll: true });
+  micOptions.scrollTop = selected.offsetTop - (micOptions.clientHeight - selected.offsetHeight) / 2;
+}
+
+function setupMicPicker() {
+  window.addEventListener("resize", positionMicOptions);
+  micPicker.closest(".settings__scroll").addEventListener("scroll", positionMicOptions);
+  microphoneInput.addEventListener("click", () => {
+    if (micOptions.inert) openMicOptions();
+    else closeMicOptions();
+  });
+  micPicker.addEventListener("keydown", (event) => {
+    const key = event.key;
+    if (key === "Escape" && !micOptions.inert) {
+      event.preventDefault();
+      closeMicOptions();
+      microphoneInput.focus();
+    } else if (key === "ArrowDown" || key === "ArrowUp") {
+      event.preventDefault();
+      if (micOptions.inert) return openMicOptions();
+      const next = key === "ArrowDown" ? event.target.nextElementSibling : event.target.previousElementSibling;
+      if (next?.parentElement === micOptions) next.focus();
+    } else if (!micOptions.inert && (key === "Home" || key === "End")) {
+      event.preventDefault();
+      (key === "Home" ? micOptions.firstElementChild : micOptions.lastElementChild).focus();
+    }
+  });
+  settingsDialog.addEventListener("click", (event) => {
+    if (!micPicker.contains(event.target)) closeMicOptions();
+  });
+  settingsDialog.addEventListener("focusin", (event) => {
+    if (!micPicker.contains(event.target)) closeMicOptions();
+  });
+  settingsDialog.addEventListener("close", closeMicOptions);
 }
 
 async function loadSettings() {
@@ -527,6 +600,7 @@ const ACTION_META = {
   terminal: { label: "Терминал", icon: ">_" },
   open_path: { label: "Открыть путь", icon: "↗" },
   browser_tabs: { label: "Новые вкладки", icon: "↗" },
+  scenario: { label: "Сценарий", icon: "↳" },
   open_url: { label: "Открыть ссылку", icon: "↗" },
   list_apps: { label: "Приложения", icon: "☰" },
   search: { label: "Поиск в сети", icon: "⌕" },
@@ -679,7 +753,11 @@ async function sendMessage() {
     // Ошибка уже показана в чате.
   } finally {
     setBusy(false);
-    messageInput.focus();
+    if (voiceOpen) {
+      startVoiceLoop();
+    } else if (!workspace.classList.contains("workspace--scenarios")) {
+      messageInput.focus();
+    }
   }
 }
 
@@ -1097,7 +1175,7 @@ async function listenVoiceLevel() {
   try {
     voiceLevelUnlisten = await eventApi.listen("voice-level", (event) => {
       const value = Number(event.payload);
-      if (Number.isFinite(value)) {
+      if (!voiceMuted && Number.isFinite(value)) {
         voiceLevelValue = Math.min(1, Math.max(0, value));
       }
     });
@@ -1280,9 +1358,39 @@ async function resetVoiceAfterSettings() {
   await refreshVoicePreflight();
 }
 
+function setVoiceMuted(muted) {
+  voiceMuted = muted;
+  voiceMicOffButton.classList.toggle("is-muted", muted);
+  voiceMicOffButton.title = muted ? "Включить микрофон" : "Выключить микрофон";
+  voiceMicOffButton.setAttribute("aria-label", voiceMicOffButton.title);
+}
+
+async function toggleVoiceMic() {
+  if (!voiceOpen) return;
+  setVoiceMuted(!voiceMuted);
+  if (!voiceMuted) {
+    startVoiceLoop();
+    return;
+  }
+  voiceLevelValue = 0;
+  const id = ++voiceLoopId;
+  voiceLoopRunning = false;
+  try {
+    await invoke("stop_voice_recording");
+  } catch (error) {
+    if (voiceOpen && id === voiceLoopId) {
+      setVoiceMuted(false);
+      voiceReply.textContent = `Не удалось выключить микрофон: ${String(error)}`;
+      startVoiceLoop();
+    }
+  }
+}
+
 function startVoiceLoop() {
   if (
+    voiceMuted ||
     !voiceOpen ||
+    busy ||
     !voiceModelReady ||
     voicePendingTerminal ||
     voiceLoopRunning ||
@@ -1342,29 +1450,37 @@ function startVoiceLoop() {
 }
 
 async function submitVoiceMessage(text) {
-  let result;
+  setBusy(true);
   try {
-    result = await requestAssistant(text, true);
+    const result = await requestAssistant(text, true);
+    if (voiceOpen) {
+      return showVoiceResult(result);
+    }
+    return { pendingConfirmation: false };
   } catch (error) {
     if (voiceOpen) {
       voiceReply.textContent = `Ошибка: ${String(error)}`;
     }
     throw error;
+  } finally {
+    setBusy(false);
+    startVoiceLoop();
   }
-  if (voiceOpen) {
-    voiceReply.textContent = result.reply;
-  }
-  const pending = Array.isArray(result.actions)
-    ? result.actions.find((action) => action && action.pending_confirmation)
-    : null;
-  showVoiceConfirm(pending ?? null);
-  return { pendingConfirmation: Boolean(pending) };
+}
+
+function showVoiceResult(result) {
+  voiceReply.textContent = result.reply;
+  const pending = result.actions?.find((action) => action?.pending_confirmation);
+  voicePendingTerminal = Boolean(pending);
+  showVoiceConfirm(pending);
+  return { pendingConfirmation: voicePendingTerminal };
 }
 
 async function confirmVoiceTerminal() {
-  if (!voicePendingTerminal) {
+  if (!voicePendingTerminal || busy) {
     return;
   }
+  setBusy(true);
   voiceConfirmRun.disabled = true;
   voiceConfirmCancel.disabled = true;
   appendTyping();
@@ -1372,11 +1488,9 @@ async function confirmVoiceTerminal() {
     const result = await invoke("confirm_voice_terminal");
     removeTyping();
     if (voiceOpen) {
-      voiceReply.textContent = result.reply;
+      showVoiceResult(result);
     }
     appendAssistantResult(result);
-    voicePendingTerminal = false;
-    showVoiceConfirm(null);
   } catch (error) {
     removeTyping();
     appendMessage("error", `Ошибка: ${String(error)}`);
@@ -1386,30 +1500,36 @@ async function confirmVoiceTerminal() {
     voicePendingTerminal = false;
     showVoiceConfirm(null);
   } finally {
+    setBusy(false);
     voiceConfirmRun.disabled = false;
     voiceConfirmCancel.disabled = false;
-    if (voiceOpen && voiceModelReady) {
-      startVoiceLoop();
-    }
+    startVoiceLoop();
   }
 }
 
 async function cancelVoiceTerminal() {
-  if (!voicePendingTerminal) {
+  if (!voicePendingTerminal || busy) {
     return;
   }
+  setBusy(true);
   voiceConfirmRun.disabled = true;
   voiceConfirmCancel.disabled = true;
   try {
-    await invoke("cancel_voice_terminal");
+    const result = await invoke("cancel_voice_terminal");
+    if (result) {
+      appendAssistantResult(result);
+      if (voiceOpen) {
+        voiceReply.textContent = result.reply;
+      }
+    }
   } catch {
     // Команда уже могла быть снята.
-  }
-  voicePendingTerminal = false;
-  showVoiceConfirm(null);
-  voiceConfirmRun.disabled = false;
-  voiceConfirmCancel.disabled = false;
-  if (voiceOpen && voiceModelReady) {
+  } finally {
+    setBusy(false);
+    voicePendingTerminal = false;
+    showVoiceConfirm(null);
+    voiceConfirmRun.disabled = false;
+    voiceConfirmCancel.disabled = false;
     startVoiceLoop();
   }
 }
@@ -1439,17 +1559,55 @@ async function cancelSttModelInstall() {
   await refreshVoicePreflight();
 }
 
+function leaveWorkspaceScreen(section, hide) {
+  section.classList.add("workspace-screen--leaving");
+  return window.setTimeout(() => {
+    hide();
+    section.classList.remove("workspace-screen--leaving");
+  }, WORKSPACE_EXIT_MS);
+}
+
 function setNavigation(mode) {
-  const voice = mode === "voice";
-  chatOpenButton.classList.toggle("nav-item--active", !voice);
-  voiceOpenButton.classList.toggle("nav-item--active", voice);
-  if (voice) {
-    chatOpenButton.removeAttribute("aria-current");
-    voiceOpenButton.setAttribute("aria-current", "page");
-  } else {
-    voiceOpenButton.removeAttribute("aria-current");
-    chatOpenButton.setAttribute("aria-current", "page");
+  const leavingScenarios = mode === "chat" && workspace.classList.contains("workspace--scenarios");
+  const tabs = { chat: chatOpenButton, voice: voiceOpenButton, scenarios: scenariosOpenButton };
+  for (const [name, button] of Object.entries(tabs)) {
+    const active = name === mode;
+    button.classList.toggle("nav-item--active", active);
+    if (active) {
+      button.setAttribute("aria-current", "page");
+    } else {
+      button.removeAttribute("aria-current");
+    }
   }
+  workspace.classList.toggle("workspace--scenarios", mode === "scenarios");
+  if (mode !== "chat" && scenariosCloseTimer !== null) {
+    window.clearTimeout(scenariosCloseTimer);
+    scenariosCloseTimer = null;
+    scenariosSection.classList.remove("workspace-screen--leaving");
+  }
+  if (mode === "scenarios") {
+    void scenarioEditor.open();
+  } else if (leavingScenarios) {
+    scenariosCloseTimer = leaveWorkspaceScreen(scenariosSection, () => {
+      scenariosCloseTimer = null;
+      scenarioEditor.close();
+    });
+  } else if (scenariosCloseTimer === null) {
+    scenarioEditor.close();
+  }
+}
+
+function openChat() {
+  if (voiceOpen) {
+    closeVoice();
+  } else {
+    setNavigation("chat");
+  }
+}
+
+function openScenarios() {
+  closeVoice();
+  setNavigation("scenarios");
 }
 
 async function openVoice() {
@@ -1457,6 +1615,7 @@ async function openVoice() {
     return;
   }
   voiceOpen = true;
+  setVoiceMuted(false);
   voicePendingTerminal = false;
   voiceLoopRunning = false;
   voiceModelReady = false;
@@ -1469,7 +1628,7 @@ async function openVoice() {
     window.clearTimeout(voiceCloseTimer);
     voiceCloseTimer = null;
   }
-  voiceSection.classList.remove("voice--leaving");
+  voiceSection.classList.remove("workspace-screen--leaving");
   voiceSection.hidden = false;
   voiceMicOffButton.hidden = false;
   workspace.classList.add("workspace--voice");
@@ -1495,18 +1654,14 @@ function closeVoice() {
   void stopVoiceListening();
   stopOrb();
   voiceMicOffButton.hidden = true;
-  voiceSection.classList.add("voice--leaving");
-  workspace.classList.remove("workspace--voice");
   if (voiceCloseTimer !== null) {
     window.clearTimeout(voiceCloseTimer);
   }
-  voiceCloseTimer = window.setTimeout(() => {
+  voiceCloseTimer = leaveWorkspaceScreen(voiceSection, () => {
     voiceCloseTimer = null;
-    if (!voiceOpen) {
-      voiceSection.hidden = true;
-      voiceSection.classList.remove("voice--leaving");
-    }
-  }, VOICE_EXIT_MS);
+    voiceSection.hidden = true;
+  });
+  workspace.classList.remove("workspace--voice");
   voiceSetup.hidden = true;
   voiceStage.hidden = true;
   voiceAnswer.hidden = true;
@@ -1561,12 +1716,14 @@ async function init() {
     sendButton.disabled = true;
     settingsOpen.disabled = true;
     voiceOpenButton.disabled = true;
+    scenariosOpenButton.disabled = true;
     return;
   }
 
   settingsOpen.addEventListener("click", () => {
     void openSettings();
   });
+  setupMicPicker();
   settingsCancel.addEventListener("click", closeSettings);
   settingsClose.addEventListener("click", closeSettings);
   settingsForm.addEventListener("submit", (event) => {
@@ -1621,11 +1778,13 @@ async function init() {
   sttModelBrowseButton.addEventListener("click", () => {
     void browseSttModel();
   });
-  chatOpenButton.addEventListener("click", closeVoice);
+  scenarioEditor = createScenarioEditor(invoke);
+  chatOpenButton.addEventListener("click", openChat);
+  scenariosOpenButton.addEventListener("click", openScenarios);
   voiceOpenButton.addEventListener("click", () => {
     void openVoice();
   });
-  voiceMicOffButton.addEventListener("click", closeVoice);
+  voiceMicOffButton.addEventListener("click", toggleVoiceMic);
   voiceInstallButton.addEventListener("click", () => {
     void installSttModel();
   });

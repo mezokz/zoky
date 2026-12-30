@@ -57,6 +57,16 @@
               <path d="M12 19v3" />
             </svg>
           </button>
+          <button class="nav-item" id="scenarios-open" type="button" aria-label="Сценарии" title="Сценарии">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 15 3-8m3-1 6 3m-1 3-4 5m-6 0 3 2" />
+              <circle cx="5" cy="17" r="2" />
+              <circle cx="10" cy="5" r="2" />
+              <circle cx="19" cy="10" r="2" />
+              <circle cx="12" cy="19" r="2" />
+            </svg>
+          </button>
         </nav>
 
         <div class="sidebar__footer">
@@ -242,7 +252,7 @@
             </div>
           </div>
 
-          <button class="voice__mic-off" id="voice-mic-off" type="button">
+          <button class="voice__mic-off" id="voice-mic-off" type="button" aria-label="Выключить микрофон" title="Выключить микрофон">
             <svg
               class="icon"
               viewBox="0 0 24 24"
@@ -257,8 +267,56 @@
               <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6" />
               <path d="M17 16.95A7 7 0 0 1 5 12v-2M12 19v3" />
             </svg>
-            <span>Выключить микрофон</span>
           </button>
+        </section>
+        <section class="scenarios" id="scenarios" hidden aria-labelledby="scenarios-title">
+          <header class="scenarios__header">
+            <h2 id="scenarios-title">Сценарии</h2>
+          </header>
+
+          <div class="scenarios__body">
+            <div class="scenarios__viewport" id="scenario-viewport" aria-label="Холст сценария">
+              <div class="scenarios__canvas" id="scenario-canvas">
+                <svg class="scenarios__wires" id="scenario-wires" width="100%" height="100%">
+                  <defs>
+                    <marker id="scenario-arrow" viewBox="0 0 10 10" refX="9" refY="5"
+                      markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                      <path d="M1 1L9 5L1 9" fill="none" stroke="var(--color-text-secondary)" stroke-width="1.5" />
+                    </marker>
+                  </defs>
+                  <g id="scenario-connections"></g>
+                </svg>
+                <div id="scenario-blocks"></div>
+              </div>
+              <p class="scenarios__empty" id="scenario-empty">Добавьте блок запуска и блоки действий.</p>
+            </div>
+
+            <aside class="scenarios__toolbar" aria-label="Инструменты сценария">
+              <div class="scenarios__tools">
+                <button class="button button--quiet" id="scenario-add-trigger" type="button" draggable="true">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="4" y="5" width="16" height="14" rx="3" /><path d="M12 9v6m-3-3h6" />
+                  </svg>
+                  Блок запуска
+                </button>
+                <button class="button button--quiet" id="scenario-add-action" type="button" draggable="true">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="4" y="5" width="16" height="14" rx="3" /><path d="M12 9v6m-3-3h6" />
+                  </svg>
+                  Блок действия
+                </button>
+                <button class="button button--quiet" id="scenario-link" type="button" aria-pressed="false">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <circle cx="5" cy="12" r="2" /><path d="M7 12h13m-5-5 5 5-5 5" />
+                  </svg>
+                  Связать
+                </button>
+              </div>
+              <button class="button button--quiet" id="scenario-remove" type="button" disabled>Удалить выбранное</button>
+              <button class="button button--primary" id="scenario-save" type="button">Сохранить</button>
+              <p class="scenarios__status" id="scenario-status" role="status"></p>
+            </aside>
+          </div>
         </section>
       </div>
     </div>
@@ -331,7 +389,7 @@
             </label>
           </div>
           <label class="field">
-            <span class="field__label">Проводник</span>
+            <span class="field__label">Проводник по умолчанию</span>
             <input
               class="field__input"
               id="file-manager"
@@ -360,12 +418,13 @@
               spellcheck="false"
             />
           </label>
-          <label class="field">
-            <span class="field__label">Микрофон</span>
-            <select class="field__input" id="microphone">
-              <option value="">Системный</option>
-            </select>
-          </label>
+          <div class="field" id="mic-picker">
+            <label class="field__label" id="mic-label" for="microphone">Микрофон</label>
+            <button type="button" class="field__input mic-picker__button" id="microphone"
+              aria-haspopup="listbox" aria-controls="mic-options" aria-expanded="false"
+              aria-labelledby="mic-label microphone">Системный</button>
+            <div class="mic-picker__list" id="mic-options" role="listbox" aria-labelledby="mic-label" inert></div>
+          </div>
           <div class="field">
             <label class="field__label" for="stt-model-path">STT-модель</label>
             <div class="field__controls">
@@ -437,6 +496,7 @@
       </section>
     </template>
 
+    <script src="scenarios.js" defer></script>
     <script src="app.js" defer></script>
   </body>
 </html>

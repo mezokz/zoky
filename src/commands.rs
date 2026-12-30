@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tauri::{Emitter, State};
 use zoky_app::config::Settings;
 
+use crate::scenarios::Scenario;
 use crate::state::{
     AppState, LlmStatusView, SettingsView, SttModelStatusView, VoiceListenResult,
 };
@@ -38,6 +39,19 @@ pub async fn send_message(
             let _ = app.emit("assistant-stream", delta);
         })
         .await
+}
+
+#[tauri::command]
+pub async fn list_scenarios(state: State<'_, Arc<AppState>>) -> Result<Scenario, String> {
+    state.inner().list_scenarios()
+}
+
+#[tauri::command]
+pub async fn save_scenario(
+    state: State<'_, Arc<AppState>>,
+    scenario: Scenario,
+) -> Result<Scenario, String> {
+    state.inner().save_scenario(scenario)
 }
 
 #[tauri::command]
@@ -89,8 +103,13 @@ pub async fn voice_listen(
 }
 
 #[tauri::command]
+pub fn stop_voice_recording(state: State<'_, Arc<AppState>>) {
+    state.inner().stop_voice_recording();
+}
+
+#[tauri::command]
 pub async fn voice_cancel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    state.inner().cancel_voice();
+    state.inner().cancel_voice().await;
     Ok(())
 }
 
@@ -102,9 +121,10 @@ pub async fn confirm_voice_terminal(
 }
 
 #[tauri::command]
-pub async fn cancel_voice_terminal(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    state.inner().cancel_voice_terminal();
-    Ok(())
+pub async fn cancel_voice_terminal(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<zoky_app::TurnResult>, String> {
+    Ok(state.inner().cancel_voice_terminal().await)
 }
 
 #[tauri::command]

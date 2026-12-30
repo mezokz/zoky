@@ -1,5 +1,6 @@
 mod commands;
 mod desktop;
+mod scenarios;
 mod state;
 
 use std::sync::Arc;
@@ -37,6 +38,8 @@ fn main() {
             commands::save_settings,
             commands::llm_status,
             commands::send_message,
+            commands::list_scenarios,
+            commands::save_scenario,
             commands::restart_llm,
             commands::check_llama_server,
             commands::default_models_dir,
@@ -48,6 +51,7 @@ fn main() {
             commands::list_microphones,
             commands::voice_listen,
             commands::voice_cancel,
+            commands::stop_voice_recording,
             commands::confirm_voice_terminal,
             commands::cancel_voice_terminal,
             commands::open_url,
