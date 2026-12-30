@@ -14,11 +14,13 @@ search_google, search_youtube (query) - найти, включить что-то
 volume (query) - громкость: "30", "+10", "-10"
 media (query) - только управление плеером: "pause", "play", "next", "previous", "+10", "-10" (секунды)
 time - время и дата
-terminal (command) - расчёты, файлы, процессы
+terminal (command) - выполнить явно запрошенную shell-команду или операцию с файлами/процессами
 ask (text) - переспросить, если непонятно
 final (text) - разговор и всё остальное
 
-Если ни одно действие не подходит - final.
+На обычные вопросы отвечай сам через final. Для неоднозначного запроса используй ask.
+Не подменяй открытие приложения выполнением команды в shell.
+"2+2=?" -> {"action":"final","text":"4"}
 
 "запусти яндекс музыку" -> {"action":"open","target":"яндекс музыка"}
 "включи на ютубе лофи" -> {"action":"search_youtube","query":"лофи"}
@@ -31,18 +33,212 @@ final (text) - разговор и всё остальное
 "выключи звук" -> {"action":"final","text":"Это я пока не умею."}
 "#;
 
-const ACTIONS: &[&str] = &[
-    "open",
-    "close_app",
-    "search_google",
-    "search_youtube",
-    "volume",
-    "media",
-    "time",
-    "terminal",
-    "ask",
-    "final",
-];
+/// Выделяет первое слово действия, сохраняя исходный регистр аргументов.
+pub fn request_parts(request: &str) -> (String, &str) {
+    let mut request = request.trim().trim_end_matches(['.', '!', '?']).trim_end();
+    loop {
+        let mut parts = request.splitn(2, char::is_whitespace);
+        let verb = parts
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(',')
+            .to_lowercase();
+        let rest = parts.next().unwrap_or_default().trim_start();
+        if matches!(verb.as_str(), "пожалуйста" | "please" | "можешь" | "можете")
+            && !rest.is_empty()
+        {
+            request = rest;
+        } else {
+            return (verb, rest);
+        }
+    }
+}
+
+pub fn has_unspecified_target(target: &str) -> bool {
+    let target = target
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '«' | '»' | '"' | ',' | ':'));
+    matches!(
+        target.to_lowercase().as_str(),
+        "" | "приложение"
+            | "программу"
+            | "команду"
+            | "что-нибудь"
+            | "что-то"
+            | "это"
+            | "его"
+            | "её"
+            | "ее"
+            | "их"
+            | "пожалуйста"
+    )
+}
+
+pub fn allows_media(request: &str) -> bool {
+    allowed_actions(request).contains(&"media")
+}
+
+fn allowed_actions(request: &str) -> &'static [&'static str] {
+    const REPLY: &[&str] = &["ask", "final"];
+    let (verb, rest) = request_parts(request);
+    let target = rest.to_lowercase();
+    let system_target = target.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        [
+            "файл",
+            "папк",
+            "директори",
+            "каталог",
+            "процесс",
+            "служб",
+            "диск",
+        ]
+        .iter()
+        .any(|stem| word.starts_with(stem))
+    }) || rest.starts_with(['/', '~']);
+    let shell_request = target.starts_with("команду ")
+        || target.starts_with("команду:")
+        || target.starts_with("command ")
+        || target.contains("в терминале");
+    if matches!(verb.as_str(), "сколько" | "который")
+        && matches!(
+            rest.to_lowercase().as_str(),
+            "времени" | "сейчас времени" | "час"
+        )
+    {
+        return &["time", "ask", "final"];
+    }
+    if has_unspecified_target(rest)
+        && !matches!(
+            verb.as_str(),
+            "пауза"
+                | "продолжи"
+                | "следующий"
+                | "предыдущий"
+                | "дальше"
+                | "стоп"
+                | "тише"
+                | "громче"
+        )
+    {
+        return REPLY;
+    }
+    match verb.as_str() {
+        "открой" | "открыть" | "откройте" | "зайди" | "перейди" | "open" => {
+            &["open", "search_google", "search_youtube", "ask", "final"]
+        }
+        "запусти" | "запустить" | "запустите" | "включи" | "run" | "launch" | "start" => {
+            if rest.split_whitespace().next().is_some_and(|word| {
+                matches!(
+                    word.to_lowercase().trim_end_matches(':'),
+                    "команду" | "команда" | "скрипт" | "command"
+                )
+            }) {
+                &["terminal", "ask", "final"]
+            } else {
+                &[
+                    "open",
+                    "search_google",
+                    "search_youtube",
+                    "media",
+                    "ask",
+                    "final",
+                ]
+            }
+        }
+        "закрой" | "закрыть" | "quit" | "close" => &["close_app", "ask", "final"],
+        "выключи" | "выключить" | "останови" | "заверши" | "terminate" => {
+            if system_target {
+                &["close_app", "terminal", "ask", "final"]
+            } else {
+                &["close_app", "media", "ask", "final"]
+            }
+        }
+        "найди" | "найти" | "поищи" | "загугли" | "search" => {
+            &["open", "search_google", "search_youtube", "ask", "final"]
+        }
+        "покажи" if system_target => &["open", "terminal", "ask", "final"],
+        "покажи" => &[
+            "open",
+            "search_google",
+            "search_youtube",
+            "time",
+            "ask",
+            "final",
+        ],
+        "выполни" | "выполнить" | "execute" if shell_request => {
+            &["terminal", "ask", "final"]
+        }
+        "создай" | "удали" | "переименуй" | "перемести" | "скопируй" | "проверь"
+            if system_target =>
+        {
+            &["terminal", "ask", "final"]
+        }
+        "сделай" | "установи" | "поставь" | "убавь" | "прибавь" | "увеличь" | "уменьши"
+        | "убери" | "тише" | "громче" => &["volume", "media", "ask", "final"],
+        "пауза"
+        | "продолжи"
+        | "играй"
+        | "воспроизведи"
+        | "переключи"
+        | "следующий"
+        | "предыдущий"
+        | "трек"
+        | "дальше"
+        | "стоп"
+        | "промотай"
+        | "перемотай"
+        | "мотни"
+        | "мотай"
+        | "отмотай"
+        | "назад"
+        | "вперёд"
+        | "вперед"
+        | "верни"
+        | "вернись" => &["media", "ask", "final"],
+        _ => REPLY,
+    }
+}
+
+fn turn_actions(request: &str, history: &[ChatMessage]) -> &'static [&'static str] {
+    let actions = allowed_actions(request);
+    if actions.len() > 2 {
+        return actions;
+    }
+    // Ответ на уточнение может выбрать один из уже предложенных вариантов.
+    let answer = request.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let Some(question) = history
+        .last()
+        .filter(|message| message.role == Role::Assistant)
+    else {
+        return actions;
+    };
+    let choices: Vec<_> = question
+        .content
+        .split('«')
+        .skip(1)
+        .filter_map(|rest| {
+            rest.split_once('»')
+                .map(|(choice, _)| choice.to_lowercase())
+        })
+        .collect();
+    let choice = choices.contains(&answer)
+        || (choices.len() >= 2
+            && matches!(
+                answer.as_str(),
+                "первое" | "первый" | "второе" | "второй" | "1" | "2"
+            ));
+    if !choice {
+        return actions;
+    }
+    let previous = history
+        .iter()
+        .find(|message| message.role == Role::User)
+        .map_or(actions, |message| allowed_actions(&message.content));
+    if previous.contains(&"terminal") {
+        actions
+    } else {
+        previous
+    }
+}
 
 const NOT_UNDERSTOOD: &str = "Не понял, повтори, пожалуйста.";
 
@@ -98,7 +294,7 @@ impl Brain {
         request: &str,
         history: &[ChatMessage],
         context: Option<&str>,
-        mut execute_action: F,
+        execute_action: F,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<TurnResult, BrainError>
     where
@@ -106,26 +302,57 @@ impl Brain {
     {
         // Обычно история пуста. Она передаётся только как короткий фрагмент
         // уточняющего диалога и очищается после разрешения неоднозначности.
+        let allowed = turn_actions(request, history);
         let mut messages = Vec::with_capacity(2 + history.len());
         // System-сообщение всегда должно быть первым.
-        messages.push(ChatMessage::system(Self::system_prompt(context)));
+        let prompt = if allowed.len() == 2 {
+            concat!(
+                "Ты ZoKy. Отвечай на вопросы по-русски через ",
+                "{\"action\":\"final\",\"text\":\"ответ\"}. ",
+                "Если намерение неоднозначно, задай уточняющий вопрос через ",
+                "{\"action\":\"ask\",\"text\":\"вопрос\"}."
+            )
+            .to_owned()
+        } else {
+            Self::system_prompt(context)
+        };
+        messages.push(ChatMessage::system(prompt));
         messages.extend(history.iter().cloned());
         messages.push(ChatMessage::user(request));
 
         let (raw, tokens_per_second) = self
-            .complete_and_rate(&messages, &action_schema(ACTIONS), on_text)
+            .complete_and_rate(&messages, &action_schema(allowed), on_text)
             .await?;
-        let done = |reply: String, actions: Vec<ActionSummary>| -> Result<TurnResult, BrainError> {
-            Ok(TurnResult {
-                reply,
+        Ok(self
+            .handle_response(
+                request,
+                history,
+                allowed,
+                &raw,
                 tokens_per_second,
-                actions,
-            })
+                execute_action,
+            )
+            .await)
+    }
+
+    async fn handle_response(
+        &self,
+        request: &str,
+        history: &[ChatMessage],
+        allowed: &[&str],
+        raw: &str,
+        tokens_per_second: Option<f64>,
+        mut execute_action: impl FnMut(&AgentAction) -> Result<ActionSummary, String>,
+    ) -> TurnResult {
+        let done = |reply: String, actions: Vec<ActionSummary>| TurnResult {
+            reply,
+            tokens_per_second,
+            actions,
         };
 
         // Ответ не является действием — воспринимаем как обычный текст.
-        let Ok(action) = Self::extract_agent_action(&raw) else {
-            return done(Self::clean_final_text(&raw), Vec::new());
+        let Ok(action) = Self::extract_agent_action(raw) else {
+            return done(Self::clean_final_text(raw), Vec::new());
         };
         let kind = action.normalized_kind();
 
@@ -141,13 +368,20 @@ impl Brain {
                 reply = NOT_UNDERSTOOD.to_owned();
             }
             // Уточнение сохраняем, чтобы ответ пользователя попал в историю.
-            let asked = kind == "ask" || Self::looks_like_clarifying_question(&reply);
+            let asked = kind == "ask"
+                || (allowed.len() > 2 && Self::looks_like_clarifying_question(&reply));
             let actions = if asked {
                 vec![ActionSummary::ask(reply.clone())]
             } else {
                 Vec::new()
             };
             return done(reply, actions);
+        }
+
+        // Сервер иногда отвечает без схемы. Проверка обязательна и для этого пути.
+        if !allowed.contains(&kind.as_str()) {
+            let question = "Уточните, пожалуйста, что вы хотите сделать.".to_owned();
+            return done(question.clone(), vec![ActionSummary::ask(question)]);
         }
 
         // Страховка от слабой модели: плеер трогаем, только если о нём просили.
@@ -910,6 +1144,67 @@ fn decode_partial_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn math_and_ambiguous_requests_cannot_execute_model_actions() {
+        let brain = Brain::new(LlmClient::new("http://127.0.0.1:1/v1", "stub").unwrap());
+        for request in [
+            "2+2=?",
+            "Как закрыть Firefox?",
+            "Открой что-нибудь",
+            "Проверь 2+2",
+        ] {
+            let allowed = turn_actions(request, &[]);
+            assert_eq!(allowed, ["ask", "final"]);
+            let result = brain
+                .handle_response(
+                    request,
+                    &[],
+                    allowed,
+                    r#"{"action":"terminal","command":"ls"}"#,
+                    None,
+                    |_| panic!("the model triggered a system action without permission"),
+                )
+                .await;
+            assert_eq!(result.actions[0].type_, "ask");
+        }
+
+        let request = "2+2=?";
+        let result = brain
+            .handle_response(
+                request,
+                &[],
+                turn_actions(request, &[]),
+                r#"{"action":"final","text":"4"}"#,
+                None,
+                |_| panic!("math question triggered a system action"),
+            )
+            .await;
+        assert_eq!(result.reply, "4");
+        assert!(result.actions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_search_and_shell_requests_keep_their_own_tools() {
+        assert!(turn_actions("Выполни команду ls", &[]).contains(&"terminal"));
+        assert!(!turn_actions("Открой терминал", &[]).contains(&"terminal"));
+        let request = "Найди в Google проект ZOKY";
+        let brain = Brain::new(LlmClient::new("http://127.0.0.1:1/v1", "stub").unwrap());
+        let result = brain
+            .handle_response(
+                request,
+                &[],
+                turn_actions(request, &[]),
+                r#"{"action":"search_google","query":"ZOKY"}"#,
+                None,
+                |action| {
+                    assert_eq!(action.query(), Some("ZOKY"));
+                    Ok(ActionSummary::search("search_google", "ZOKY", "stub"))
+                },
+            )
+            .await;
+        assert_eq!(result.actions[0].type_, "search_google");
+    }
 
     #[test]
     fn media_needs_a_player_word() {

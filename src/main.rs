@@ -1,4 +1,5 @@
 mod commands;
+mod desktop;
 mod state;
 
 use std::sync::Arc;
@@ -117,7 +118,7 @@ fn ensure_desktop_entry() {
         .unwrap_or_else(|| Ok(()))
         .and_then(|_| write_if_changed(&icon_path, ICON))
         .and_then(|_| fs::create_dir_all(data_dir.join("applications")))
-        .and_then(|_| write_if_changed(&desktop_path, desktop.as_bytes()));
+        .and_then(|_| create_desktop_entry(&desktop_path, desktop.as_bytes()));
 
     if let Err(error) = result {
         eprintln!("failed to install desktop entry: {error}");
@@ -149,4 +150,46 @@ fn write_if_changed(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
         return Ok(());
     }
     std::fs::write(path, data)
+}
+
+#[cfg(target_os = "linux")]
+fn create_desktop_entry(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::{ErrorKind, Write};
+
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => file.write_all(data),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) fn scratch_dir() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("zoky-test-{}-{id}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shortcut_is_created_once_and_preserves_user_settings() {
+        let dir = scratch_dir();
+        let path = dir.join("zoky.desktop");
+        let initial = b"[Desktop Entry]\nExec=/usr/bin/zoky\n";
+        let custom = b"[Desktop Entry]\nExec=/home/user/zoky --custom\nName=My ZoKy\n";
+        super::create_desktop_entry(&path, initial).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), initial);
+        fs::write(&path, custom).unwrap();
+        super::create_desktop_entry(&path, initial).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), custom);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

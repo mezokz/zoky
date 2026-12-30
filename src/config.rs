@@ -19,6 +19,8 @@ pub struct Settings {
     /// Команда или название файлового менеджера; пусто — системный.
     /// Стоит перед `local`, чтобы TOML записал поле выше таблицы.
     pub file_manager: String,
+    /// Имя браузера в PATH. Пустое поле оставляет системный браузер.
+    pub browser: String,
     /// Источник PulseAudio/PipeWire; пусто — системный по умолчанию.
     pub microphone: String,
     /// Путь к модели STT; пусто — стандартная модель в `~/zoky/models`.
@@ -30,6 +32,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             file_manager: String::new(),
+            browser: String::new(),
             microphone: String::new(),
             stt_model_path: default_stt_model_path()
                 .map(|path| path.to_string_lossy().into_owned())
@@ -80,6 +83,7 @@ impl Settings {
     }
 
     pub fn normalize(&mut self) {
+        self.browser = self.browser.trim().to_owned();
         if self.stt_model_path.trim().is_empty()
             && let Ok(path) = default_stt_model_path()
         {
@@ -383,6 +387,19 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_defaults_to_system_and_survives_toml_round_trip() {
+        let legacy = "[local]\nmodel_path = \"old.gguf\"";
+        let mut settings: Settings = toml::from_str(legacy).unwrap();
+        assert!(settings.browser.is_empty());
+        settings.browser = "mullvad-browser".to_owned();
+        let serialized = toml::to_string(&settings).unwrap();
+        assert_eq!(
+            toml::from_str::<Settings>(&serialized).unwrap().browser,
+            "mullvad-browser"
+        );
+    }
 
     #[test]
     fn models_dir_is_home_zoky_models() {
