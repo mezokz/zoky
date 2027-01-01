@@ -1,5 +1,6 @@
 :root {
   color-scheme: dark;
+  accent-color: #fff;
   --color-background: #202020;
   --color-sidebar: #202020;
   --color-elevated: #303030;
@@ -107,7 +108,7 @@ code {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   width: 100%;
   margin-top: 20px;
 }
@@ -125,8 +126,8 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 42px;
+  height: 42px;
   padding: 0;
   border: 0;
   border-radius: 14px;
@@ -153,15 +154,20 @@ button.nav-item:hover {
 }
 
 /* Match the visible strokes despite different padding inside the SVGs. */
+#voice-open .icon {
+  width: 16.2px;
+  height: 16.2px;
+}
+
 #chat-open .icon,
 #settings-open .icon {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
 }
 
 #scenarios-open .icon {
-  width: 22px;
-  height: 22px;
+  width: 19.8px;
+  height: 19.8px;
 }
 
 .nav-item--active .icon {
@@ -1890,7 +1896,7 @@ button.nav-item:hover {
   .sidebar__nav {
     display: flex;
     flex-direction: row;
-    gap: 8px;
+    gap: 8.8px;
     width: auto;
     margin-top: 0;
   }
@@ -1963,7 +1969,7 @@ button.nav-item:hover {
   }
 }
 
-/* Сценарии */
+/* Команды */
 
 .workspace--scenarios > :not(.scenarios) {
   visibility: hidden;
@@ -1999,7 +2005,7 @@ button.nav-item:hover {
 
 .scenarios__body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(128px, 21vw, 188px);
+  grid-template-columns: minmax(0, 1fr) clamp(265px, 32vw, 355px);
   flex: 1;
   gap: 10px;
   min-height: 0;
@@ -2124,7 +2130,6 @@ button.nav-item:hover {
 }
 
 .scenario-block.is-selected {
-  border-color: var(--color-text-secondary);
   z-index: 1;
 }
 
@@ -2175,3 +2180,96 @@ button.nav-item:hover {
     font-size: 11px;
   }
 }
+
+.scenarios__header, .scenarios__tools, #cmd-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.scenarios__header h2 { margin-right: 8px; }
+.scenarios__header .button, .scenarios__toolbar .button {
+  font-size: 13px;
+  min-height: 34px;
+  padding: 6px 10px;
+}
+.scenarios__tools .button { flex: auto; justify-content: center; }
+.scenarios__toolbar > * { flex-shrink: 0; }
+.scenarios__toolbar { scrollbar-width: thin; }
+.scenarios__status:empty { display: none; }
+.scenarios__status, #cmd-fields small, #cmd-fields strong, #cmd-prompt, #cmd-log {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#cmd-tabs { border-bottom: 1px solid var(--color-border); }
+#cmd-tabs button {
+  flex: auto;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  padding: 5px 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+#cmd-tabs button[aria-pressed=true] { border-color: #fff; color: #fff; }
+#cmd-fields, #cmd-question, #cmd-fields label {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 9px;
+}
+#cmd-fields label, #cmd-fields small { gap: 4px; font-size: 12px; color: var(--color-text-secondary); }
+#cmd-fields strong { font-weight: 550; font-size: 14px; }
+.scenarios :is(.command-picker,textarea), .scenarios__toolbar input {
+  background: #222;
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 7px;
+  width: 100%;
+  min-width: 0;
+  font: 13px/1.45 var(--font-ui);
+}
+.scenarios .command-picker {
+  height: 38px;
+  padding: 0 36px 0 12px;
+  background: #252525;
+  border-color: #494949;
+  transition: background-color var(--duration-fast), border-color var(--duration-fast);
+}
+.scenarios .command-picker:is(:enabled:hover, :focus-visible, [aria-expanded="true"]) {
+  background-color: var(--color-elevated);
+  border-color: #626262;
+}
+.scenarios .command-picker:disabled { opacity: .6; cursor: default; }
+#command-options {
+  position: fixed;
+  inset: auto;
+  z-index: 20;
+  font-size: 13px;
+}
+#command-options.is-open {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition-delay: 0s;
+}
+#command-options [aria-selected="true"]::after { flex-shrink: 0; }
+.scenarios textarea { resize: vertical; }
+.scenarios #cmd-list { flex: 1 1 120px; width: auto; }
+#cmd-history { font-size: 13px; }
+#cmd-history summary { cursor: pointer; }
+#cmd-log { font: 12px/1.55 var(--font-mono); max-height: 190px; overflow: auto; }
+#cmd-question, .scenario-block--trigger .scenario-block__handle { color: #fff; }
+.scenario-block.needs-edit, .scenario-block.needs-edit .scenario-block__handle { border-color: #ebb183; color: #ebb183; }
+.scenario-block.is-selected { border-color: #fff; }
+.scenario-block__text { cursor: pointer; text-overflow: ellipsis; font-size: 13px; }
+.scenario-wire[data-when=error] .scenario-wire__line { stroke: #e99891; stroke-dasharray: 6 4; }
+.scenario-wire[data-when=yes] .scenario-wire__line { stroke: #90d9c2; }
+.scenario-wire[data-when=no] .scenario-wire__line { stroke: #efbd82; }
+@media (max-width: 640px) {
+  .scenarios__body { grid-template-columns: minmax(0,1fr); grid-template-rows: 40% minmax(0,1fr); }
+  .scenarios__header h2 { display:none; }
+}
+#cmd-results pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; font-size: 12px; }
+#cmd-jobs button { color: var(--color-text); border: 0; background: var(--color-surface); border-radius: 6px; padding: 6px; cursor: pointer; }

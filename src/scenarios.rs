@@ -118,7 +118,7 @@ impl Scenario {
 }
 
 // Обратный обход сохраняет порядок ветвей и ставит общий блок после предшественников.
-fn visit(trigger: u32, outgoing: &HashMap<u32, Vec<u32>>) -> Result<Vec<u32>, String> {
+pub(crate) fn visit(trigger: u32, outgoing: &HashMap<u32, Vec<u32>>) -> Result<Vec<u32>, String> {
     let mut active = HashSet::new();
     let mut done = HashSet::new();
     let mut ordered = Vec::new();
@@ -130,7 +130,7 @@ fn visit(trigger: u32, outgoing: &HashMap<u32, Vec<u32>>) -> Result<Vec<u32>, St
             ordered.push(id);
         } else if !done.contains(&id) {
             if !active.insert(id) {
-                return Err("Связи сценария образуют цикл.".to_owned());
+                return Err("Связи команды образуют цикл.".to_owned());
             }
             stack.push((id, true));
             if let Some(children) = outgoing.get(&id) {
@@ -212,6 +212,7 @@ fn migrate(groups: Vec<LegacyScenario>) -> Result<Scenario, String> {
     Ok(canvas)
 }
 
+#[cfg(test)]
 pub fn save(path: &Path, mut scenario: Scenario) -> Result<Scenario, String> {
     scenario.workflows()?;
     for block in &mut scenario.blocks {

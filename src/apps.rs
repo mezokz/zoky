@@ -197,7 +197,7 @@ pub fn extract_launch_query(text: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// Запускает приложение через shell-команду, собранную из доверенного Exec.
+/// Запускает приложение с аргументами из записи Exec.
 pub fn launch_installed_app(app: &InstalledApp) -> Result<(), String> {
     if app.exec.is_empty() {
         return Err(format!("у приложения «{}» нет команды запуска", app.name));
@@ -207,21 +207,17 @@ pub fn launch_installed_app(app: &InstalledApp) -> Result<(), String> {
         return Err(format!("исполняемый файл «{program}» не найден"));
     }
 
-    // Запуск через терминальный shell; аргументы экранируются, чтобы исключить инъекции.
-    let line = app
-        .exec
-        .iter()
-        .map(|part| shell_quote(part))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Command::new("sh")
-        .arg("-c")
-        .arg(line)
+    let mut child = Command::new(program)
+        .args(&app.exec[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("не удалось запустить «{}»: {error}", app.name))?;
+    // Reap the child without blocking the command until the window closes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -533,18 +529,6 @@ fn program_exists(program: &str) -> bool {
     env::var_os("PATH")
         .map(|paths| env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
         .unwrap_or(false)
-}
-
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || "-_./:=@%+,".contains(ch))
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
-    }
 }
 
 fn dedupe_aliases(values: Vec<String>) -> Vec<String> {

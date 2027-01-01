@@ -1,3 +1,4 @@
+mod builder;
 mod commands;
 mod desktop;
 mod scenarios;
@@ -38,8 +39,16 @@ fn main() {
             commands::save_settings,
             commands::llm_status,
             commands::send_message,
-            commands::list_scenarios,
-            commands::save_scenario,
+            commands::draft_command,
+            commands::suggest_inputs,
+            commands::command_data,
+            commands::save_commands,
+            commands::test_phrase,
+            commands::run_command,
+            commands::command_answer,
+            commands::command_log,
+            commands::command_results,
+            commands::stop_command,
             commands::restart_llm,
             commands::check_llama_server,
             commands::default_models_dir,
@@ -148,9 +157,7 @@ fn exec_field(path: &std::path::Path) -> String {
 
 #[cfg(target_os = "linux")]
 fn write_if_changed(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    let unchanged = std::fs::read(path)
-        .map(|old| old == data)
-        .unwrap_or(false);
+    let unchanged = std::fs::read(path).map(|old| old == data).unwrap_or(false);
     if unchanged {
         return Ok(());
     }
@@ -178,7 +185,12 @@ mod tests {
     pub(crate) fn scratch_dir() -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("zoky-test-{}-{id}", std::process::id()));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zoky-test-{}-{id}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
     }

@@ -22,8 +22,8 @@ use zoky_app::stt::transcribe;
 use zoky_app::voice::{CancelToken, RecordOutcome, record_phrase};
 use zoky_app::{Brain, LOCAL_MODEL_ID, LlamaServer, LlmClient, TurnResult};
 
-use crate::desktop;
 use crate::scenarios::{self, Scenario};
+use crate::{builder, desktop};
 
 const MAX_CLARIFICATION_MESSAGES: usize = 6;
 
@@ -66,7 +66,9 @@ pub struct AppState {
     lifecycle: AsyncMutex<()>,
     pending_clarification: Mutex<Option<PendingClarification>>,
     message_turn: AsyncMutex<()>,
-    scenario_path: Result<PathBuf, String>,
+    pub(crate) scenario_path: Result<PathBuf, String>,
+    pub engine: builder::Engine,
+    legacy_mode: AtomicBool,
     pending_scenario: Mutex<Option<ScenarioRun>>,
     install_running: AtomicBool,
     install_cancel: AtomicBool,
@@ -114,6 +116,10 @@ impl AppState {
             pending_clarification: Mutex::new(None),
             message_turn: AsyncMutex::new(()),
             scenario_path,
+            engine: Default::default(),
+            legacy_mode: AtomicBool::new(
+                std::env::var("ZOKY_LEGACY_SCENARIOS").as_deref() == Ok("1"),
+            ),
             pending_scenario: Mutex::new(None),
             install_running: AtomicBool::new(false),
             install_cancel: AtomicBool::new(false),
@@ -160,6 +166,11 @@ impl AppState {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
 
+        if settings.local.disabled {
+            self.stop_server_now();
+            self.set_status(LlmStatus::Disabled);
+            return;
+        }
         let model_path = settings.local.model_path.trim();
         if model_path.is_empty() {
             self.set_status(LlmStatus::NotConfigured { detail: None });
@@ -721,8 +732,10 @@ impl AppState {
         scenarios::load(path)
     }
 
+    #[cfg(test)]
     pub fn save_scenario(&self, scenario: Scenario) -> Result<Scenario, String> {
         let path = self.scenario_path.as_ref().map_err(Clone::clone)?;
+        self.legacy_mode.store(true, Ordering::Relaxed);
         scenarios::save(path, scenario)
     }
 
@@ -743,6 +756,38 @@ impl AppState {
         if text.is_empty() {
             return Err("Пустое сообщение".to_owned());
         }
+        let legacy = self.legacy_mode.load(Ordering::Relaxed);
+        if !legacy {
+            let reply = if let Some(r) = self.engine.resume(text).await {
+                Some(r?)
+            } else {
+                let book = self.command_book()?;
+                let hits = book.matches(text)?;
+                let matched = if !hits.is_empty() {
+                    Some((book, hits))
+                } else {
+                    builder::system(text)
+                };
+                if let Some((book, hits)) = matched {
+                    self.clear_pending_terminal();
+                    self.clear_clarification();
+                    Some(
+                        self.engine
+                            .start(book, hits, self.command_settings())
+                            .await?,
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(reply) = reply {
+                return Ok(TurnResult {
+                    reply,
+                    actions: vec![],
+                    tokens_per_second: None,
+                });
+            }
+        }
         let _turn = self.message_turn.lock().await;
         self.clear_pending_terminal();
         let pending = self.take_pending_scenario();
@@ -757,10 +802,14 @@ impl AppState {
             });
         }
 
-        let saved = self.list_scenarios().unwrap_or_else(|error| {
-            tracing::warn!(%error, "не удалось загрузить сценарии");
+        let saved = if !legacy {
             Scenario::default()
-        });
+        } else {
+            self.list_scenarios().unwrap_or_else(|error| {
+                tracing::warn!(%error, "не удалось загрузить сценарии");
+                Scenario::default()
+            })
+        };
         if let Some(block) = saved.matching_trigger(&trigger) {
             self.clear_clarification();
             let name = saved.names.get(&block.id).unwrap_or(&block.text).clone();
@@ -1156,7 +1205,7 @@ impl AppState {
         let base_url = self.ready_base_url()?;
         let client =
             LlmClient::new(&base_url, LOCAL_MODEL_ID).map_err(|error| error.to_string())?;
-        let brain = Brain::new(client);
+        let brain = Brain::new(client.with_thinking(settings.local.thinking));
         let app_context = format!(
             "\nПриложения по умолчанию: файлы/проводник — {}; браузер — {}; терминал — {}. Для открытия и закрытия используй эти названия.",
             if file_manager.is_empty() { desktop::system_file_manager_name(&apps).unwrap_or_else(|| "системный файловый менеджер".to_owned()) } else { application_label(file_manager, &apps) },
@@ -1308,12 +1357,19 @@ impl AppState {
         status.clone()
     }
 
-    fn ready_base_url(&self) -> Result<String, String> {
+    pub fn command_settings(&self) -> Settings {
+        self.settings.read().unwrap().clone()
+    }
+    pub fn command_book(&self) -> Result<builder::Book, String> {
+        builder::load(self.scenario_path.as_ref().map_err(Clone::clone)?)
+    }
+    pub fn ready_base_url(&self) -> Result<String, String> {
         #[cfg(test)]
         if let Some((base_url, _)) = &self.command_test_config {
             return Ok(base_url.clone());
         }
         match self.checked_status() {
+            LlmStatus::Disabled => Err("Команда не найдена. Локальный ИИ выключен.".into()),
             LlmStatus::Ready { base_url, .. } => Ok(base_url),
             LlmStatus::Installing { .. } => Err("Модель ещё устанавливается".to_owned()),
             LlmStatus::Starting => Err("Модель ещё запускается".to_owned()),
@@ -1561,6 +1617,22 @@ fn execute_close_app(action: &AgentAction, apps: &[InstalledApp]) -> Result<Acti
     }
 }
 
+pub(crate) fn application_running(app: &InstalledApp, close: bool) -> Result<bool, String> {
+    let processes = find_processes_by_candidates(&process_candidates_for_app(app, &app.command));
+    if close {
+        if processes.is_empty() {
+            return Err("Приложение не запущено.".into());
+        }
+        for p in &processes {
+            // SAFETY: use only process IDs returned by local application discovery.
+            if unsafe { libc::kill(p.pid, libc::SIGTERM) } != 0 {
+                return Err("Не удалось запросить закрытие.".into());
+            }
+        }
+    }
+    Ok(!processes.is_empty())
+}
+
 fn close_app_processes(app: &InstalledApp, query: &str) -> Result<ActionSummary, String> {
     let candidates = process_candidates_for_app(app, query);
     let processes = find_processes_by_candidates(&candidates);
@@ -1692,6 +1764,13 @@ fn find_processes_by_candidates(candidates: &[String]) -> Vec<RunningProcess> {
             continue;
         }
 
+        // A zombie retains its name in /proc but no longer runs an application.
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline.is_empty() {
+            continue;
+        }
         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
         let comm = process_normalize(comm.trim());
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
@@ -1699,7 +1778,6 @@ fn find_processes_by_candidates(candidates: &[String]) -> Vec<RunningProcess> {
             .and_then(|path| path.file_name().map(|name| name.to_owned()))
             .map(|name| process_normalize(&name.to_string_lossy()))
             .unwrap_or_default();
-        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let args = cmdline
             .split(|byte| *byte == 0)
             .filter(|part| !part.is_empty())
@@ -1945,7 +2023,7 @@ fn execute_terminal(action: &AgentAction) -> Result<ActionSummary, String> {
 }
 
 /// Сайты, которые часто называют по-русски.
-const SITES: &[(&str, &str)] = &[
+pub(crate) const SITES: &[(&str, &str)] = &[
     ("пинтерест", "pinterest.com"),
     ("pinterest", "pinterest.com"),
     ("ютуб", "youtube.com"),
@@ -2100,7 +2178,7 @@ fn execute_open(
 }
 
 /// Открывает папку в выбранном файловом менеджере или в системном.
-fn open_folder(path: String, file_manager: &str) -> Result<ActionSummary, String> {
+pub(crate) fn open_folder(path: String, file_manager: &str) -> Result<ActionSummary, String> {
     if file_manager.is_empty() {
         desktop::open_with_system(&path)?;
     } else {
@@ -2206,7 +2284,7 @@ fn current_time() -> Result<ActionSummary, String> {
 }
 
 /// Значение: «30» — поставить, «+10»/«-10» — изменить.
-fn pactl_volume_args(value: &str) -> Result<[String; 2], String> {
+pub(crate) fn pactl_volume_args(value: &str) -> Result<[String; 2], String> {
     let value = value.trim().trim_end_matches('%');
     let number: i32 = value
         .parse()
@@ -2315,7 +2393,7 @@ fn is_explicit_seek_request(text: &str) -> bool {
 
 /// «промотай на 20 секунд» → «+20», «отмотай на минуту» → «-60».
 /// Без слова о направлении мотаем вперёд.
-fn detect_seek_request(text: &str) -> Option<String> {
+pub(crate) fn detect_seek_request(text: &str) -> Option<String> {
     let lower = text.to_lowercase().replace('ё', "е");
     // Точка и запятая внутри числа — десятичные разделители.
     let mut before = None;
@@ -2726,6 +2804,9 @@ pub fn list_microphones() -> Vec<String> {
 }
 
 fn initial_status(settings: &Settings) -> LlmStatus {
+    if settings.local.disabled {
+        return LlmStatus::Disabled;
+    }
     let model_path = settings.local.model_path.trim();
     if model_path.is_empty() {
         LlmStatus::NotConfigured { detail: None }
@@ -2740,6 +2821,7 @@ fn initial_status(settings: &Settings) -> LlmStatus {
 
 #[derive(Debug, Clone)]
 enum LlmStatus {
+    Disabled,
     NotConfigured {
         detail: Option<String>,
     },
@@ -2786,6 +2868,12 @@ impl LlmStatus {
 
     fn view(&self) -> LlmStatusView {
         match self {
+            Self::Disabled => LlmStatusView {
+                kind: "disabled".into(),
+                message: "Локальный ИИ выключен".into(),
+                detail: None,
+                tokens_per_second: None,
+            },
             Self::NotConfigured { detail } => LlmStatusView {
                 kind: "not_configured".to_owned(),
                 message: "Модель не установлена".to_owned(),
@@ -3075,6 +3163,40 @@ fi
             .unwrap();
         assert!(!result.actions[0].ok);
         assert!(result.reply.contains("playerctl не установлен"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn typed_button_text_and_voice_bypass_chat_lock_with_model_disabled() {
+        let dir = crate::tests::scratch_dir();
+        let path = dir.join("scenarios.json");
+        let mut settings = Settings::default();
+        settings.local.disabled = true;
+        let state = AppState::with_settings(settings, None, Ok(path.clone()));
+        let book: builder::Book = serde_json::from_value(serde_json::json!({
+            "version":1,"projects":{},"commands":[{
+                "id":"a","name":"Повторить","root":1,"phrases":["скажи {WORD}"],
+                "inputs":[{"name":"WORD","kind":"text","label":"Слово"}],
+                "outputs":{"reply":"2.text"},
+                "blocks":[
+                    {"id":1,"action":"trigger","text":"","x":0,"y":0},
+                    {"id":2,"action":"format","text":"","x":0,"y":90,"fields":{
+                        "text":{"source":"literal","value":"Вы сказали {}"},
+                        "value":{"source":"input","value":"WORD"}
+                    }}
+                ],"connections":[{"from":1,"to":2}]
+            }]
+        })).unwrap();
+        builder::save(&path, &book).unwrap();
+        let _busy = state.message_turn.lock().await;
+        let hits = book.matches("скажи Мой Проект").unwrap();
+        let manual = state.engine.start(book, hits, state.command_settings()).await.unwrap();
+        assert!(manual.contains("Вы сказали Мой Проект"));
+        for voice in [false, true] {
+            let turn = state.send_message("скажи Мой Проект", voice, |_| {});
+            let result = tokio::time::timeout(Duration::from_secs(2), turn).await.unwrap().unwrap();
+            assert_eq!(manual, result.reply);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

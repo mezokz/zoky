@@ -39,7 +39,7 @@
               <path d="M1.5 8.5v7 M8.5 1.5v21 M15.5 5.5v13 M22.5 10.5v3" />
             </svg>
           </button>
-          <button class="nav-item" id="scenarios-open" type="button" aria-label="Сценарии" title="Сценарии">
+          <button class="nav-item" id="scenarios-open" type="button" aria-label="Команды" title="Команды">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m6 15 3-8m3-1 6 3m-1 3-4 5m-6 0 3 2" />
@@ -91,16 +91,16 @@
             <p class="setup__kicker">Локальная модель</p>
             <h2 id="setup-title">Модель не установлена</h2>
             <p class="setup__lead" id="setup-lead">
-              Установите стандартную модель или отмените и выберите свой файл
-              в настройках.
+              Команды работают без ИИ. Для чата можно установить модель позже.
             </p>
             <p class="setup__detail" id="setup-detail" hidden></p>
             <div class="setup__actions">
-              <button class="button button--primary" id="setup-install" type="button">
+              <button class="button button--primary" id="setup-commands" type="button">Открыть команды</button>
+              <button class="button button--quiet" id="setup-install" type="button">
                 Установить модель
               </button>
               <button class="button button--quiet" id="setup-cancel" type="button">
-                Отменить
+                В чат
               </button>
             </div>
             <p class="setup__error" id="setup-error" hidden role="alert"></p>
@@ -259,11 +259,16 @@
         </section>
         <section class="scenarios" id="scenarios" hidden aria-labelledby="scenarios-title">
           <header class="scenarios__header">
-            <h2 id="scenarios-title">Сценарии</h2>
+            <h2 id="scenarios-title">Команды</h2>
+            <button type="button" id="cmd-list" aria-label="Выбор команды"></button>
+            <button class="button button--quiet" id="scenario-add-trigger">Новая команда</button>
+            <button class="button button--quiet" id="scenario-save">Сохранить</button>
+            <button class="button button--primary" id="cmd-run">Запустить</button>
+            <button class="button button--quiet" id="cmd-stop">Остановить</button>
           </header>
 
           <div class="scenarios__body">
-            <div class="scenarios__viewport" id="scenario-viewport" aria-label="Холст сценария">
+            <div class="scenarios__viewport" id="scenario-viewport" aria-label="Холст команды">
               <div class="scenarios__canvas" id="scenario-canvas">
                 <svg class="scenarios__wires" id="scenario-wires" width="100%" height="100%">
                   <defs>
@@ -276,33 +281,33 @@
                 </svg>
                 <div id="scenario-blocks"></div>
               </div>
-              <p class="scenarios__empty" id="scenario-empty">Добавьте блок запуска и блоки действий.</p>
+              <p class="scenarios__empty" id="scenario-empty">Создайте команду или выберите пример справа.</p>
             </div>
 
-            <aside class="scenarios__toolbar" aria-label="Инструменты сценария">
+            <aside class="scenarios__toolbar" aria-label="Инструменты команды">
               <div class="scenarios__tools">
-                <button class="button button--quiet" id="scenario-add-trigger" type="button" draggable="true">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                    <rect x="4" y="5" width="16" height="14" rx="3" /><path d="M12 9v6m-3-3h6" />
-                  </svg>
-                  Блок запуска
-                </button>
-                <button class="button button--quiet" id="scenario-add-action" type="button" draggable="true">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                    <rect x="4" y="5" width="16" height="14" rx="3" /><path d="M12 9v6m-3-3h6" />
-                  </svg>
-                  Блок действия
-                </button>
-                <button class="button button--quiet" id="scenario-link" type="button" aria-pressed="false">
-                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                    <circle cx="5" cy="12" r="2" /><path d="M7 12h13m-5-5 5 5-5 5" />
-                  </svg>
-                  Связать
-                </button>
+                <button class="button button--quiet" id="scenario-add-action" draggable="true">Добавить блок</button>
+                <button class="button button--quiet" id="scenario-link" aria-pressed="false">Связать</button>
               </div>
-              <button class="button button--quiet" id="scenario-remove" type="button" disabled>Удалить выбранное</button>
-              <button class="button button--primary" id="scenario-save" type="button">Сохранить</button>
+              <nav id="cmd-tabs">
+                <button data-pane="edit">Свойства</button>
+                <button data-pane="test">Запуск</button>
+                <button data-pane="library">Примеры</button>
+              </nav>
               <p class="scenarios__status" id="scenario-status" role="status"></p>
+              <div id="cmd-fields"></div>
+              <button class="button button--quiet" id="scenario-remove" disabled>Удалить выбранное</button>
+              <details id="cmd-history">
+                <summary>Журнал выполнения</summary>
+                <pre id="cmd-log"></pre>
+                <div id="cmd-jobs"></div>
+                <details id="cmd-results"><summary>Результаты блоков</summary><pre></pre></details>
+              </details>
+              <form id="cmd-question" hidden>
+                <label id="cmd-prompt" for="cmd-answer"></label>
+                <input id="cmd-answer" required autocomplete="off">
+                <button class="button button--primary">Ответить</button>
+              </form>
             </aside>
           </div>
         </section>
@@ -337,6 +342,8 @@
 
         <section class="settings__section">
           <h3>Локальная модель</h3>
+          <label><input type="checkbox" id="llm-disabled"> Выключить ИИ и освободить память</label>
+          <label><input type="checkbox" id="llm-thinking"> Включить рассуждения в чате, если модель поддерживает</label>
           <div class="field">
             <label class="field__label" for="model-path">Файл модели</label>
             <div class="field__controls">

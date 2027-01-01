@@ -162,7 +162,7 @@ function updateChatState() {
   const needsModel = statusKind === "not_configured" || statusKind === "model_missing";
   const modelBusy = statusKind === "starting" || statusKind === "installing";
   const showSetup = needsModel && !setupDismissed;
-  const showDismissed = needsModel && !messages && setupDismissed;
+  const showDismissed = (needsModel && !messages && setupDismissed) || statusKind === "disabled";
   const centered = !messages && statusKind !== "ready";
 
   chat.classList.toggle("chat--centered", centered);
@@ -185,9 +185,9 @@ function updateChatState() {
   installCancelButton.hidden = statusKind !== "installing";
 
   if (showDismissed) {
-    empty.querySelector(".empty__title").textContent = "Модель не настроена";
+    empty.querySelector(".empty__title").textContent = "Какую команду запустить?";
     empty.querySelector(".empty__hint").textContent =
-      "Откройте настройки, чтобы выбрать файл модели.";
+      "Соберите свою команду в разделе «Команды». ИИ для запуска не нужен.";
   } else if (statusKind === "ready") {
     empty.querySelector(".empty__title").textContent = "О чём поговорим?";
     empty.querySelector(".empty__hint").textContent =
@@ -314,7 +314,7 @@ function applyStatus(status) {
     statusRate.hidden = false;
     statusRate.textContent = `${Math.round(rate)} ток/с`;
   } else {
-    statusRate.hidden = false;
+    statusRate.hidden = true;
     statusRate.textContent = "— ток/с";
   }
   errorDetail.textContent = statusDetail;
@@ -322,13 +322,13 @@ function applyStatus(status) {
   if (statusKind === "model_missing") {
     setupTitle.textContent = "Файл модели не найден";
     setupLead.textContent =
-      "Установите стандартную модель или отмените и выберите другой файл в настройках.";
+      "Команды доступны без ИИ. Для чата выберите другой файл в настройках.";
     setupDetail.textContent = statusDetail;
     setupDetail.hidden = !statusDetail;
   } else if (statusKind === "not_configured") {
-    setupTitle.textContent = "Модель не установлена";
+    setupTitle.textContent = "Соберите первую команду";
     setupLead.textContent =
-      "Установите стандартную модель или отмените и выберите свой файл в настройках.";
+      "Команды уже работают без ИИ. Для свободного чата установите модель или выберите файл в настройках.";
     setupDetail.textContent = statusDetail;
     setupDetail.hidden = !statusDetail;
   }
@@ -492,6 +492,8 @@ function renderMarkdown(text) {
 
 function fillSettings(view) {
   const { settings } = view;
+  document.getElementById("llm-disabled").checked = !!settings.local.disabled;
+  document.getElementById("llm-thinking").checked = !!settings.local.thinking;
   modelPathInput.value = settings.local.model_path;
   gpuLayersInput.value = settings.local.gpu_layers;
   contextSizeInput.value = settings.local.context_size;
@@ -697,7 +699,7 @@ const ACTION_META = {
   terminal: { label: "Терминал", icon: ">_" },
   open_path: { label: "Открыть путь", icon: "↗" },
   browser_tabs: { label: "Новые вкладки", icon: "↗" },
-  scenario: { label: "Сценарий", icon: "↳" },
+  scenario: { label: "Команда", icon: "↳" },
   open_url: { label: "Открыть ссылку", icon: "↗" },
   list_apps: { label: "Приложения", icon: "☰" },
   search: { label: "Поиск в сети", icon: "⌕" },
@@ -879,6 +881,8 @@ async function saveSettings(event) {
     microphone: microphoneInput.value,
     stt_model_path: sttModelPathInput.value.trim(),
     local: {
+      disabled: document.getElementById("llm-disabled").checked,
+      thinking: document.getElementById("llm-thinking").checked,
       model_path: modelPathInput.value.trim(),
       gpu_layers: toInteger(gpuLayersInput.value),
       context_size: toInteger(contextSizeInput.value),
@@ -1877,6 +1881,10 @@ async function init() {
     void installDefaultModel();
   });
   setupCancelButton.addEventListener("click", dismissSetup);
+  document.getElementById("setup-commands").addEventListener("click", () => {
+    dismissSetup();
+    openScenarios();
+  });
   installCancelButton.addEventListener("click", () => {
     void cancelModelInstall();
   });

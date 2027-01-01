@@ -12,6 +12,7 @@ pub struct LlmClient {
     tokenize_root: String,
     model: String,
     http: reqwest::Client,
+    thinking: bool,
 }
 
 impl LlmClient {
@@ -46,7 +47,13 @@ impl LlmClient {
             tokenize_root: root.to_owned(),
             model: model.to_owned(),
             http,
+            thinking: false,
         })
+    }
+
+    pub fn with_thinking(mut self, enabled: bool) -> Self {
+        self.thinking = enabled;
+        self
     }
 
     pub async fn count_tokens(&self, content: &str) -> Result<usize, LlmError> {
@@ -147,7 +154,7 @@ impl LlmClient {
             "temperature": 0.1,
             "max_tokens": 512,
             "response_format": { "type": "json_object", "schema": schema },
-            "chat_template_kwargs": { "enable_thinking": false },
+            "chat_template_kwargs": { "enable_thinking": self.thinking },
         });
 
         let mut response = self.post_stream(&body).await?;

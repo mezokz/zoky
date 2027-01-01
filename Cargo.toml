@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 directories = "6"
+regex = "1"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }

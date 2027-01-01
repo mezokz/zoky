@@ -26,7 +26,7 @@ pub fn is_terminal(target: &str) -> bool {
     )
 }
 
-fn find_executable(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     find_executable_in(name, &path)
 }

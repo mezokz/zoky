@@ -72,6 +72,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.local.disabled {
+            return Ok(());
+        }
         if self.local.model_path.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "Укажите путь к файлу модели (.gguf)".to_owned(),
@@ -99,6 +102,8 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalSettings {
+    pub disabled: bool,
+    pub thinking: bool,
     pub model_path: String,
     pub gpu_layers: u32,
     pub context_size: u32,
@@ -107,6 +112,8 @@ pub struct LocalSettings {
 impl Default for LocalSettings {
     fn default() -> Self {
         Self {
+            disabled: false,
+            thinking: false,
             model_path: String::new(),
             gpu_layers: 0,
             context_size: 4096,

@@ -3,10 +3,9 @@ use std::sync::Arc;
 use tauri::{Emitter, State};
 use zoky_app::config::Settings;
 
-use crate::scenarios::Scenario;
-use crate::state::{
-    AppState, LlmStatusView, SettingsView, SttModelStatusView, VoiceListenResult,
-};
+use crate::builder::{self, Book, Hit};
+use crate::state::{AppState, LlmStatusView, SettingsView, SttModelStatusView, VoiceListenResult};
+use serde_json::{Value, json};
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsView, String> {
@@ -42,16 +41,62 @@ pub async fn send_message(
 }
 
 #[tauri::command]
-pub async fn list_scenarios(state: State<'_, Arc<AppState>>) -> Result<Scenario, String> {
-    state.inner().list_scenarios()
+pub async fn command_data(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    let apps = zoky_app::list_installed_apps()
+        .iter()
+        .map(|a| json!([a.desktop_file, a.label()]))
+        .collect::<Vec<_>>();
+    Ok(json!({"book":state.command_book()?,"catalog":builder::catalog(),"apps":apps}))
 }
-
 #[tauri::command]
-pub async fn save_scenario(
+pub async fn save_commands(state: State<'_, Arc<AppState>>, book: Book) -> Result<(), String> {
+    builder::save(state.scenario_path.as_ref().map_err(Clone::clone)?, &book)
+}
+#[tauri::command]
+pub async fn test_phrase(book: Book, text: String) -> Result<Vec<Hit>, String> {
+    book.matches(&text)
+}
+#[tauri::command]
+pub async fn run_command(
     state: State<'_, Arc<AppState>>,
-    scenario: Scenario,
-) -> Result<Scenario, String> {
-    state.inner().save_scenario(scenario)
+    id: String,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    state
+        .engine
+        .start(
+            state.command_book()?,
+            vec![Hit {
+                id,
+                name: String::new(),
+                values,
+            }],
+            state.command_settings(),
+        )
+        .await
+}
+#[tauri::command]
+pub async fn command_answer(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+) -> Result<String, String> {
+    state
+        .engine
+        .resume(&text)
+        .await
+        .ok_or("Ввод не ожидается.")?
+}
+#[tauri::command]
+pub fn command_results(state: State<'_, Arc<AppState>>) -> Value {
+    json!(state.engine.results())
+}
+#[tauri::command]
+pub fn command_log(state: State<'_, Arc<AppState>>) -> Value {
+    json!(state.engine.journal())
+}
+#[tauri::command]
+pub fn stop_command(state: State<'_, Arc<AppState>>, pid: Option<u32>) {
+    state.engine.stop(pid)
 }
 
 #[tauri::command]
@@ -169,4 +214,20 @@ pub async fn open_url(url: String) -> Result<(), String> {
     }
     let settings = Settings::load().unwrap_or_default();
     crate::desktop::open_url(url, &settings.browser)
+}
+
+#[tauri::command]
+pub async fn draft_command(state: State<'_, Arc<AppState>>, text: String) -> Result<Value, String> {
+    builder::assistant::draft(&state.ready_base_url()?, &text).await
+}
+#[tauri::command]
+pub async fn suggest_inputs(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    text: String,
+) -> Result<Value, String> {
+    Ok(json!(
+        builder::assistant::suggest(&state.command_book()?, &state.ready_base_url()?, &id, &text)
+            .await?
+    ))
 }
