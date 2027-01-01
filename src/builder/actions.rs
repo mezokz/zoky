@@ -62,23 +62,504 @@ async fn cli(tool: &str, args: &[&str], input: Option<&str>) -> Result<String> {
     .await
     .map_err(|_| format!("{tool} не ответил за 30 секунд."))?
 }
-fn copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_symlink() {
-        return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
-    }
-    if src.is_dir() {
-        fs::create_dir(dst)?;
-        for e in fs::read_dir(src)? {
-            let e = e?;
-            copy_new(&e.path(), &dst.join(e.file_name()))?;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+#[derive(PartialEq, Eq, Clone)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn new(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            size: m.size(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
         }
-    } else if src.is_file() {
-        let mut f = fs::File::create_new(dst)?;
-        std::io::copy(&mut fs::File::open(src)?, &mut f)?;
+    }
+
+    fn same_inode(&self, m: &fs::Metadata) -> bool {
+        self.dev == m.dev() && self.ino == m.ino()
+    }
+
+    fn matches(&self, m: &fs::Metadata, renamed: bool) -> bool {
+        let current = Self::new(m);
+        self.same_inode(m)
+            && self.mode == current.mode
+            && self.size == current.size
+            && self.modified == current.modified
+            && (renamed || self.changed == current.changed)
+    }
+}
+
+fn copy_new(
+    src: &Path,
+    dst: &Path,
+    stop: &runner::Cancellation,
+    dirs: &mut Vec<PathBuf>,
+    tree: &mut Map<PathBuf, Stamp>,
+    root: &Path,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    stop.check()?;
+    let metadata = src.symlink_metadata()?;
+    if metadata.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
     } else {
-        return Err(std::io::Error::other("Нужен обычный файл."));
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(std::io::Error::other(
+                "Нужен обычный файл, папка или символическая ссылка.",
+            ));
+        }
+        let mut source = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | if metadata.is_dir() {
+                        libc::O_DIRECTORY
+                    } else {
+                        0
+                    },
+            )
+            .open(src)?;
+        let metadata = source.metadata()?;
+        let initial = Stamp::new(&metadata);
+        if metadata.is_dir() {
+            if dst != root {
+                fs::create_dir(dst)?;
+            }
+            dirs.push(dst.to_owned());
+            let pinned = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
+            for e in fs::read_dir(pinned)? {
+                let e = e?;
+                copy_new(&e.path(), &dst.join(e.file_name()), stop, dirs, tree, root)?;
+            }
+            fs::set_permissions(dst, metadata.permissions())?;
+        } else if metadata.is_file() {
+            let mut target = fs::File::create_new(dst)?;
+            let mut buffer = vec![0; 256 * 1024];
+            loop {
+                stop.check()?;
+                let n = source.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                target.write_all(&buffer[..n])?;
+            }
+            target.set_permissions(metadata.permissions())?;
+            target.sync_all()?;
+        } else {
+            return Err(std::io::Error::other("Источник изменился."));
+        }
+        if !initial.matches(&source.metadata()?, false) {
+            return Err(std::io::Error::other(
+                "Источник изменился во время копирования.",
+            ));
+        }
+        if dst.symlink_metadata()?.mode() != metadata.mode() {
+            return Err(std::io::Error::other("Не удалось сохранить права доступа."));
+        }
+    }
+    tree.insert(
+        dst.strip_prefix(root).unwrap().to_owned(),
+        Stamp::new(&dst.symlink_metadata()?),
+    );
+    Ok(())
+}
+
+fn stage_path(parent: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".zoky-stage-{}-{serial}", std::process::id()))
+}
+fn private_dir(parent: &Path, reserved: &Path) -> std::io::Result<PathBuf> {
+    loop {
+        let stage = stage_path(parent);
+        if stage == reserved {
+            continue;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+struct PinnedDir(fs::File);
+impl PinnedDir {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Ok(Self(
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                .open(path)?,
+        ))
+    }
+
+    fn path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+
+    fn entry(&self, path: &Path) -> PathBuf {
+        self.path().join(path.file_name().unwrap())
+    }
+}
+
+enum Inverse {
+    EmptyDirectory,
+    Tree(Map<PathBuf, Stamp>),
+    Move {
+        parent: PinnedDir,
+        original: PathBuf,
+    },
+}
+
+pub(super) struct Undo {
+    parent: PinnedDir,
+    dest: PathBuf,
+    stamp: Stamp,
+    inverse: Inverse,
+    cleanup_warning: Option<std::io::Error>,
+}
+
+impl Undo {
+    pub fn apply(self) -> std::io::Result<()> {
+        let dest = self.parent.entry(&self.dest);
+        let changed = || {
+            std::io::Error::other(format!(
+                "«{}» изменился после выполнения.",
+                self.dest.display()
+            ))
+        };
+        let metadata = dest.symlink_metadata()?;
+        if !self.stamp.same_inode(&metadata) {
+            return Err(changed());
+        }
+        let stage = if metadata.is_dir() {
+            None
+        } else {
+            Some(private_dir(&self.parent.path(), &dest)?)
+        };
+        let entry = stage
+            .as_ref()
+            .map_or_else(|| stage_path(&self.parent.path()), |p| p.join("entry"));
+        if let Err(e) = rename_new(&dest, &entry) {
+            if let Some(stage) = stage {
+                let _ = fs::remove_dir(stage);
+            }
+            return Err(e);
+        }
+        let reverse = || {
+            if !self.stamp.same_inode(&entry.symlink_metadata()?) {
+                return Err(changed());
+            }
+            match &self.inverse {
+                Inverse::Move { parent, original } => rename_new(&entry, &parent.entry(original)),
+                Inverse::EmptyDirectory => fs::remove_dir(&entry),
+                Inverse::Tree(tree) => {
+                    let mut dirs = Vec::new();
+                    let mut count = 0;
+                    if !verify_tree(&entry, &entry, tree, &mut dirs, &mut count)?
+                        || count != tree.len()
+                    {
+                        return Err(changed());
+                    }
+                    let result = (|| {
+                        for (dir, mode) in &dirs {
+                            fs::set_permissions(dir, fs::Permissions::from_mode(*mode | 0o700))?;
+                        }
+                        if entry.symlink_metadata()?.is_dir() {
+                            fs::remove_dir_all(&entry)
+                        } else {
+                            fs::remove_file(&entry)
+                        }
+                    })();
+                    if result.is_err() {
+                        for (dir, mode) in dirs.into_iter().rev() {
+                            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
+                        }
+                    }
+                    result
+                }
+            }
+        };
+        let result = reverse();
+        if result.is_err()
+            && let Err(e) = rename_new(&entry, &dest)
+        {
+            return Err(std::io::Error::other(format!(
+                "Не удалось восстановить «{}». Данные оставлены в «{}». {e}",
+                self.dest.display(),
+                stage
+                    .as_ref()
+                    .map_or_else(
+                        || self.dest.with_file_name(entry.file_name().unwrap()),
+                        |stage| self
+                            .dest
+                            .with_file_name(stage.file_name().unwrap())
+                            .join("entry")
+                    )
+                    .display()
+            )));
+        }
+        if let Some(stage) = stage {
+            fs::remove_dir(stage)?;
+        }
+        result
+    }
+}
+
+fn verify_tree(
+    entry: &Path,
+    root: &Path,
+    tree: &Map<PathBuf, Stamp>,
+    dirs: &mut Vec<(PathBuf, u32)>,
+    count: &mut usize,
+) -> std::io::Result<bool> {
+    let relative = entry.strip_prefix(root).unwrap();
+    let metadata = entry.symlink_metadata()?;
+    if !tree
+        .get(relative)
+        .is_some_and(|stamp| stamp.matches(&metadata, entry == root))
+    {
+        return Ok(false);
+    }
+    *count += 1;
+    if metadata.is_dir() {
+        dirs.push((entry.to_owned(), metadata.mode()));
+        for e in fs::read_dir(entry)? {
+            if !verify_tree(&e?.path(), root, tree, dirs, count)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn filesystem_action(
+    id: &str,
+    values: &Values,
+    stop: &runner::Cancellation,
+) -> std::io::Result<Undo> {
+    let dest = Path::new(&values["dir"]).join(&values["name"]);
+    let parent = PinnedDir::open(dest.parent().unwrap())?;
+    let target = parent.entry(&dest);
+    let inverse;
+    let stamp;
+    let cleanup_warning;
+    if matches!(id, "copy" | "move") {
+        let original = PathBuf::from(&values["path"]);
+        let source_parent =
+            PinnedDir::open(original.parent().ok_or_else(|| {
+                std::io::Error::other("Нельзя переместить или скопировать корень.")
+            })?)?;
+        let src = source_parent.entry(&original);
+        let metadata = src.symlink_metadata()?;
+        if metadata.is_dir()
+            && parent.path().canonicalize()?.ancestors().any(|ancestor| {
+                ancestor
+                    .metadata()
+                    .is_ok_and(|m| m.dev() == metadata.dev() && m.ino() == metadata.ino())
+            })
+        {
+            return Err(std::io::Error::other("Нельзя поместить папку внутрь себя."));
+        }
+        if id == "move" {
+            stamp = Stamp::new(&metadata);
+            cleanup_warning = None;
+            stop.commit(|| rename_new(&src, &target))?;
+            inverse = Inverse::Move {
+                parent: source_parent,
+                original,
+            };
+        } else {
+            (stamp, inverse, cleanup_warning) = stage_creation(
+                &target,
+                stop,
+                |entry, dirs, tree| copy_new(&src, entry, stop, dirs, tree, entry),
+                false,
+                metadata.is_dir(),
+            )?;
+        }
+    } else {
+        (stamp, inverse, cleanup_warning) = stage_creation(
+            &target,
+            stop,
+            |entry, _, _| {
+                if id == "mkdir" {
+                    fs::create_dir(entry)
+                } else {
+                    let mut file = fs::File::create_new(entry)?;
+                    for chunk in values["text"].as_bytes().chunks(256 * 1024) {
+                        stop.check()?;
+                        file.write_all(chunk)?;
+                    }
+                    file.sync_all()
+                }
+            },
+            id == "mkdir",
+            false,
+        )?;
+    }
+    Ok(Undo {
+        parent,
+        dest,
+        stamp,
+        inverse,
+        cleanup_warning,
+    })
+}
+
+fn stage_creation(
+    dest: &Path,
+    stop: &runner::Cancellation,
+    create: impl FnOnce(&Path, &mut Vec<PathBuf>, &mut Map<PathBuf, Stamp>) -> std::io::Result<()>,
+    mkdir: bool,
+    copy_directory: bool,
+) -> std::io::Result<(Stamp, Inverse, Option<std::io::Error>)> {
+    stop.check()?;
+    let stage = private_dir(dest.parent().unwrap(), dest)?;
+    let entry = if copy_directory {
+        stage.clone()
+    } else {
+        stage.join("entry")
+    };
+    let mut dirs = Vec::new();
+    let mut tree = Map::new();
+    let result = (|| {
+        create(&entry, &mut dirs, &mut tree)?;
+        let stamp = Stamp::new(&entry.symlink_metadata()?);
+        tree.entry(PathBuf::new()).or_insert_with(|| stamp.clone());
+        stop.commit(|| rename_new(&entry, dest))?;
+        Ok((
+            stamp,
+            if mkdir {
+                Inverse::EmptyDirectory
+            } else {
+                Inverse::Tree(tree)
+            },
+        ))
+    })();
+    if result.is_err() {
+        for dir in dirs {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        if let Err(cleanup) = fs::remove_dir_all(&stage) {
+            return Err(std::io::Error::other(format!(
+                "Не удалось убрать временные данные. {cleanup}"
+            )));
+        }
+    }
+    result.map(|(stamp, inverse)| {
+        let warning = if copy_directory {
+            None
+        } else {
+            fs::remove_dir(stage).err()
+        };
+        (stamp, inverse, warning)
+    })
+}
+
+pub(super) fn access(path: &Path, mode: libc::c_int) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: raw points to a NUL-terminated path for the duration of the call.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, raw.as_ptr(), mode, libc::AT_EACCESS) } != 0 {
+        return Err(format!(
+            "Нет доступа к «{}». {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
+}
+
+impl catalog::Action {
+    pub fn check_static(&self, values: &Values) -> Result<()> {
+        let duration = match self.id.as_str() {
+            "wait" | "timer" => values.get("seconds"),
+            "ready" | "program" | "script" => values.get("timeout"),
+            _ => None,
+        };
+        if let Some(duration) = duration.filter(|v| !v.is_empty()) {
+            seconds(duration)?;
+        }
+        Ok(())
+    }
+
+    pub fn preflight(&self, v: &Values) -> Result<()> {
+        self.check_static(v)?;
+        match self.id.as_str() {
+            "program" | "script" => {
+                let exe = Path::new(&v["exe"]);
+                let executable = exe.metadata().map_err(io)?.permissions().mode() & 0o111 != 0;
+                if self.id == "script" && !executable {
+                    access(exe, libc::R_OK)?;
+                    access(Path::new("/bin/sh"), libc::X_OK)?;
+                } else {
+                    access(exe, libc::X_OK)?;
+                }
+                if !v["dir"].is_empty() {
+                    access(Path::new(&v["dir"]), libc::X_OK)?;
+                }
+                if v["args"].contains('\0') || v["arg"].contains('\0') {
+                    return Err("Аргументы содержат нулевой байт.".into());
+                }
+            }
+            "mkdir" | "write" | "copy" | "move" => {
+                let parent = Path::new(&v["dir"]);
+                access(parent, libc::W_OK | libc::X_OK)?;
+                let dest = parent.join(&v["name"]);
+                match dest.symlink_metadata() {
+                    Ok(_) => return Err(format!("«{}» уже существует.", dest.display())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io(e)),
+                }
+                if matches!(self.id.as_str(), "copy" | "move") {
+                    let path = Path::new(&v["path"]);
+                    let parent = path
+                        .parent()
+                        .ok_or("Нельзя переместить или скопировать корень.")?;
+                    if self.id == "move" {
+                        access(parent, libc::W_OK | libc::X_OK)?;
+                    } else {
+                        let metadata = path.symlink_metadata().map_err(io)?;
+                        if metadata.is_dir() {
+                            access(path, libc::R_OK | libc::X_OK)?;
+                        } else if metadata.is_file() {
+                            access(path, libc::R_OK)?;
+                        } else if !metadata.is_symlink() {
+                            return Err(
+                                "Нужен обычный файл, папка или символическая ссылка.".into()
+                            );
+                        }
+                    }
+                }
+            }
+            "read" => access(Path::new(&v["path"]), libc::R_OK)?,
+            "find" => access(Path::new(&v["dir"]), libc::R_OK | libc::X_OK)?,
+            "trash" => access(
+                Path::new(&v["path"])
+                    .parent()
+                    .ok_or("Нельзя удалить корень.")?,
+                libc::W_OK | libc::X_OK,
+            )?,
+            _ => {}
+        }
+        Ok(())
+    }
 }
 // Every managed process starts a fresh process group. If a timeout or
 // cancellation drops its future, stop shell children as well as the leader.
@@ -253,7 +734,7 @@ impl Run {
                 if id == "ready" {
                     timeout(seconds(&v["timeout"])?, async {
                         loop {
-                            if let Some(rx) = &mut self.service
+                            if let Some((_, rx)) = &mut self.service
                                 && let Ok(outcome) = rx.try_recv()
                             {
                                 self.service = None;
@@ -308,47 +789,29 @@ impl Run {
                 )
             }
             "mkdir" | "write" | "copy" | "move" => {
-                let dest = Path::new(&v["dir"]).join(&v["name"]);
-                self.log(format!("Назначение — {}", dest.display()));
-                if dest.symlink_metadata().is_ok() {
-                    return Err(format!("«{}» уже существует.", dest.display()));
+                let (id, values, stop) = (id.to_owned(), v.clone(), self.stop_token());
+                let undo =
+                    tokio::task::spawn_blocking(move || filesystem_action(&id, &values, &stop))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(io)?;
+                out = one("path", undo.dest.display());
+                if let Some(error) = &undo.cleanup_warning {
+                    self.log(format!("Не удалось убрать пустую временную папку. {error}"));
                 }
-                match id {
-                    "mkdir" => fs::create_dir(&dest).map_err(io)?,
-                    "write" => fs::File::create_new(&dest)
-                        .and_then(|mut f| f.write_all(v["text"].as_bytes()))
-                        .map_err(io)?,
-                    _ => {
-                        let src = PathBuf::from(&v["path"]);
-                        if dest
-                            .parent()
-                            .unwrap()
-                            .canonicalize()
-                            .map_err(io)?
-                            .starts_with(src.canonicalize().map_err(io)?)
-                        {
-                            return Err("Нельзя поместить папку внутрь себя.".into());
-                        }
-                        if id == "move" {
-                            rename_new(&src, &dest).map_err(io)?;
-                        } else {
-                            let d = dest.clone();
-                            tokio::task::spawn_blocking(move || copy_new(&src, &d))
-                                .await
-                                .map_err(|e| e.to_string())?
-                                .map_err(io)?;
-                        }
-                    }
-                }
-                out = one("path", dest.display())
+                self.undo.push(undo);
             }
             "read" => {
                 let mut buf = String::new();
-                fs::File::open(&v["path"])
-                    .map_err(io)?
-                    .take(1048577)
-                    .read_to_string(&mut buf)
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&v["path"])
                     .map_err(io)?;
+                if !file.metadata().map_err(io)?.is_file() {
+                    return Err("Нужен обычный файл.".into());
+                }
+                file.take(1048577).read_to_string(&mut buf).map_err(io)?;
                 if buf.len() > 1048576 {
                     return Err("Файл больше 1 МБ.".into());
                 }
@@ -517,6 +980,7 @@ impl Run {
                     sleep(seconds(&v["seconds"])?).await
                 }
                 if id != "wait" {
+                    self.mark_irreversible(&a.title);
                     cli(tool, &["--", "ZoKy", &v["text"]], None).await?;
                 }
             }

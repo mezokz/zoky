@@ -37,8 +37,10 @@ function createScenarioEditor(invoke) {
   function updateControls() {
     const unavailable = !scenario || saving;
     el("scenario-add-trigger").disabled = saving || !book;
-    el("cmd-run").disabled = unavailable;
+    el("cmd-run").disabled = unavailable || runtimeBusy;
+    el("cmd-debug").disabled = unavailable || runtimeBusy;
     el("cmd-list").disabled = unavailable;
+    el("scenario-save").setAttribute("aria-label", dirty() ? "Сохранить изменения" : "Сохранить команды");
     saveButton.disabled = !book || saving;
     for (const { button } of blockTools) {
       button.disabled = unavailable;
@@ -248,6 +250,7 @@ function createScenarioEditor(invoke) {
     scenario.connections.push({ from: source, to: id, when: node(source).action === "branch" ? "yes" : "" });
     clearInvalidConditions();
     bindCondition(node(id));
+    checkpoint();
     showStatus("Связь добавлена. Выберите ещё один целевой блок или нажмите на начало, чтобы сменить его.");
     renderWires();
     renderSelection();
@@ -280,6 +283,7 @@ function createScenarioEditor(invoke) {
       frame = null;
       const point = canvasPoint(latest);
       moveBlock(block, card, point.x - drag.x, point.y - drag.y);
+      checkpoint(drag);
       latest = null;
     }
 
@@ -328,6 +332,7 @@ function createScenarioEditor(invoke) {
         event.preventDefault();
         const [dx, dy] = offsets[event.key];
         moveBlock(block, card, block.x + dx, block.y + dy);
+        checkpoint(handle);
         showStatus("Сохраните изменения.");
       }
     });
@@ -366,6 +371,7 @@ function createScenarioEditor(invoke) {
     }
     renderWires();
     renderSelection();
+    paintExecution();
   }
 
   function revealBlock(block) {
@@ -380,7 +386,7 @@ function createScenarioEditor(invoke) {
       return;
     }
     const id = Math.max(0, ...scenario.blocks.map((block) => block.id)) + 1;
-    const block = { id, text: "", action: "", fields: {}, x, y };
+    const block = { id, text: "", action: "", fields: {}, command: "", x, y };
     const previous = node(selectedBlock);
     while(scenario.blocks.some(b=>Math.abs(b.x-block.x)<blockWidth && Math.abs(b.y-block.y)<blockHeight)) {
       block.y+=112;
@@ -394,6 +400,7 @@ function createScenarioEditor(invoke) {
     source = null;
     selectedWire = null;
     selectedBlock = id;
+    checkpoint();
     showStatus("Выберите действие.");
     renderGraph();
     revealBlock(block);
@@ -456,7 +463,9 @@ function createScenarioEditor(invoke) {
         return;
       }
       book.commands = book.commands.filter(c => c !== scenario);
-      return selectCommand(book.commands[0]);
+      selectCommand(book.commands[0]);
+      checkpoint();
+      return;
     }
     if (selectedBlock !== null) {
       scenario.blocks = scenario.blocks.filter((block) => block.id !== selectedBlock);
@@ -470,13 +479,23 @@ function createScenarioEditor(invoke) {
     selectedWire = null;
     source = null;
     linking = false;
+    checkpoint();
     showStatus("Сохраните изменения.");
     renderGraph();
   }
 
   removeButton.addEventListener("click", removeSelection);
-  section.addEventListener("keydown", (event) => {
-    if (event.key === "Delete" && !event.target.matches("input, .command-picker, textarea")) {
+  document.addEventListener("keydown", event => {
+    if (section.hidden) return;
+    const key = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && ["z", "y"].includes(key)) {
+      event.preventDefault();
+      if (key === "y" || event.shiftKey) restoreEdit(redo, undo);
+      else restoreEdit(undo, redo);
+      return;
+    }
+    if (event.key === "Delete" && section.contains(event.target) &&
+        !event.target.matches("input, .command-picker, textarea")) {
       removeSelection();
     }
   });
@@ -487,6 +506,113 @@ function createScenarioEditor(invoke) {
   const node = id => scenario?.blocks.find(b => b.id === id);
   const action = b => catalog.find(a => a.id === b?.action);
   let book, catalog, apps, poll, savedBook;
+  const draftKey = "zoky.command-draft.v1";
+  let draftTimer, current, previousGroup, lastEdit, closing, deferredDraft;
+  let runtimeBusy = false;
+  let debugging = false;
+  let runtimeBlocks = [];
+  let polling = false;
+  const breakpoints = new Map();
+  const encode = value => JSON.stringify(value, (_, item) => item && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+  const undo = [], redo = [];
+  const snapshot = () => ({book: encode(book), id: scenario?.id});
+  const dirty = () => !!book && encode(book) !== savedBook;
+
+  function mergeBook(base, draft, latest) {
+    const pick = (before, edited, saved) => encode(before) === encode(edited) ? saved : edited;
+    const commands = new Map(), projects = new Map();
+    const ids = new Set([...draft.commands, ...latest.commands, ...base.commands].map(c => c.id));
+    const find = (data, id) => data.commands.find(c => c.id === id);
+    for (const id of ids) {
+      const command = pick(find(base, id), find(draft, id), find(latest, id));
+      if (command) commands.set(id, command);
+    }
+    const names = new Set([base, draft, latest].flatMap(data => Object.keys(data.projects)));
+    const read = (data, name) => Object.hasOwn(data.projects, name) ? data.projects[name] : undefined;
+    for (const name of names) {
+      const value = pick(read(base, name), read(draft, name), read(latest, name));
+      if (value !== undefined) projects.set(name, value);
+    }
+    return {version: latest.version, commands: [...commands.values()], projects: Object.fromEntries(projects)};
+  }
+
+  function flushDraft() {
+    clearTimeout(draftTimer);
+    if (!book) return;
+    try {
+      if (dirty()) localStorage.setItem(draftKey, JSON.stringify({
+        book, base: savedBook, id: scenario?.id,
+      }));
+      else if (!deferredDraft) localStorage.removeItem(draftKey);
+    } catch (error) {
+      showStatus("Не удалось сохранить черновик. " + error, true);
+    }
+  }
+
+  function scheduleDraft() {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(flushDraft, 350);
+  }
+
+  function checkpoint(group) {
+    if (!book) return;
+    const next = snapshot();
+    if (current && next.book !== current.book) {
+      const now = Date.now();
+      if (!group || group !== previousGroup || now - lastEdit > 600) {
+        undo.push(current);
+        if (undo.length > 100) undo.shift();
+      }
+      previousGroup = group;
+      lastEdit = now;
+      redo.length = 0;
+      deferredDraft = false;
+      scheduleDraft();
+    }
+    current = next;
+  }
+
+  function restoreEdit(from, to) {
+    if (!from.length || saving) return false;
+    to.push(snapshot());
+    const next = from.pop();
+    book = JSON.parse(next.book);
+    selectCommand(book.commands.find(c => c.id === next.id) || book.commands[0]);
+    current = snapshot();
+    previousGroup = null;
+    scheduleDraft();
+    return true;
+  }
+
+  function confirmLeave() {
+    flushDraft();
+    return !dirty() || window.confirm("Есть несохранённые изменения. Выйти из редактора?");
+  }
+
+  window.addEventListener("pagehide", flushDraft);
+  window.addEventListener("beforeunload", event => {
+    if (closing || !dirty()) return;
+    flushDraft();
+    event.preventDefault();
+    event.returnValue = "";
+  });
+  const appWindow = window.__TAURI__?.window?.getCurrentWindow?.();
+  appWindow?.onCloseRequested(async event => {
+    if (closing || !confirmLeave()) {
+      event.preventDefault();
+      return;
+    }
+    closing = true;
+    try {
+      await invoke("finish_command_shutdown");
+    } catch (error) {
+      closing = false;
+      event.preventDefault();
+      showStatus(String(error), true);
+    }
+  }).catch(error => showStatus(String(error), true));
+
   let pane = "edit";
   const kinds = {text:"Текст",name:"Новое имя",dir:"Существующая папка",project:"Проект",path:"Файл или папка",file:"Файл",app:"Приложение",url:"Адрес",number:"Число",bool:"Да или нет",choice:"Выбор",list:"Список"};
   const literal = value => ({source:"literal", value});
@@ -503,14 +629,16 @@ function createScenarioEditor(invoke) {
   function button(text, fn) {
     const b = add("button", text);
     b.className = "button button--quiet";
-    b.onclick = fn;
+    b.onclick = async () => {
+      try { await fn(); } finally { checkpoint(); }
+    };
   }
   function edit(title, value, fn, multi = false, hint = "") {
     const label = add("label", title);
     const input = add(multi ? "textarea" : "input", "", label);
     input.value = value || "";
     input.placeholder = hint;
-    input.oninput = () => fn(input.value);
+    input.oninput = () => { fn(input.value); checkpoint(input); };
     return input;
   }
   // One popup outside the scrolling inspector, styled like the microphone picker.
@@ -592,6 +720,7 @@ function createScenarioEditor(invoke) {
     input.onclick = () => showMenu(input, title, value, options, key => {
       picker(input, title, key, options, fn);
       fn(key);
+      checkpoint();
     });
     input.onkeydown = event => {
       if (["ArrowDown","ArrowUp"].includes(event.key)) {
@@ -605,9 +734,23 @@ function createScenarioEditor(invoke) {
     picker(input, title, value, options, fn);
     return input;
   }
+  function confirmSwitch() {
+    const saved = JSON.parse(savedBook).commands.find(c => c.id === scenario?.id);
+    return !scenario || encode(saved) === encode(scenario) ||
+      window.confirm("В этой команде есть несохранённые изменения. Переключиться?");
+  }
   function commandPicker() {
     picker(list, "Выбор команды", scenario?.id, book.commands.map(c => [c.id,c.name]),
-      id => selectCommand(book.commands.find(c => c.id === id)));
+      id => {
+        if (id === scenario?.id) return;
+        if (!confirmSwitch()) {
+          commandPicker();
+          return;
+        }
+        selectCommand(book.commands.find(c => c.id === id));
+        checkpoint();
+        flushDraft();
+      });
     if (!scenario) list.textContent = "Нет команд";
   }
   function selectCommand(c) {
@@ -629,16 +772,18 @@ function createScenarioEditor(invoke) {
   }
 
   function create(name, phrases, inputs, steps) {
-    const blocks = [{id:1,x:32,y:26,text:"",action:"trigger",fields:{}}];
+    const blocks = [{id:1,x:32,y:26,text:"",action:"trigger",fields:{},command:""}];
     const connections = [];
     for (const [action, fields] of steps) {
       const n = blocks.length;
-      blocks.push({id:n+1,x:32+226*(n%2),y:26+112*n,text:"",action,fields});
+      blocks.push({id:n+1,x:32+226*(n%2),y:26+112*n,text:"",action,fields,command:""});
       connections.push({from:n,to:n+1,when:""});
     }
+    if (saving || !confirmSwitch()) return;
     const c = {id:crypto.randomUUID(),name,phrases,inputs,blocks,connections,outputs:{},root:1};
     book.commands.push(c);
     selectCommand(c);
+    checkpoint();
     showStatus("Черновик. Проверьте блоки и сохраните команду.");
   }
   el("scenario-add-trigger").onclick = () => create("Новая команда",[],[],[]);
@@ -872,16 +1017,39 @@ function createScenarioEditor(invoke) {
     const b=node(selectedBlock);
     if(!b)return add("small","Выберите блок или связь на холсте.");
     removeButton.textContent=b.id===scenario.root?"Удалить команду":"Удалить выбранное";
-    if(b.id===scenario.root)triggerFields();else actionFields(b);
+    if(b.id===scenario.root)triggerFields();
+    else {
+      const key = breakpointKey(scenario.id, b.id);
+      button(breakpoints.has(key) ? "Убрать точку останова" : "Поставить точку останова", () => {
+        if (breakpoints.has(key)) breakpoints.delete(key);
+        else breakpoints.set(key, {command: scenario.id, block: b.id});
+        properties();
+        paintExecution();
+        if (debugging) void control("command_debug_control", {action: "breakpoints", breakpoints: [...breakpoints.values()]});
+      });
+      actionFields(b);
+    }
   }
   for(const tab of el("cmd-tabs").children)tab.onclick=()=>{pane=tab.dataset.pane;properties();};
   saveButton.onclick=async()=>{
     saving=true;updateControls();blockLayer.inert=fields.inert=true;
     try {
-      const snapshot = JSON.stringify(book);
-      await invoke("save_commands",{book});
-      savedBook = snapshot;
-      showStatus("Команды сохранены.");
+      const base = JSON.parse(savedBook);
+      const report = await invoke("save_commands_partial",{book, base});
+      const errors = Object.values(report.errors);
+      const selected = scenario?.id;
+      const updated = errors.length ? mergeBook(base, book, report.book) : report.book;
+      if (encode(updated) !== encode(book)) {
+        for (const edit of [...undo, ...redo]) {
+          edit.book = encode(mergeBook(book, JSON.parse(edit.book), updated));
+        }
+        book = updated;
+        selectCommand(book.commands.find(c => c.id === selected) || book.commands[0]);
+        current = snapshot();
+      }
+      savedBook = encode(report.book);
+      flushDraft();
+      showStatus(errors.length ? errors.join("\n") : "Команды сохранены.", !!errors.length);
     }
     catch(e){showStatus(String(e),true);}
     finally{saving=false;blockLayer.inert=fields.inert=false;updateControls();}
@@ -896,26 +1064,110 @@ function createScenarioEditor(invoke) {
       return (command?.name||"Система")+" · №"+number+" · "+name+"\n"+v;
     }).join("\n\n") || "Пока нет результатов.";
   };
+  const breakpointKey = (command, block) => JSON.stringify([command, block]);
+  const blockLabels = {
+    running: "Выполняется", done: "Выполнено", error: "Ошибка", paused: "Пауза",
+    cancelled: "Остановлено", skipped: "Пропущено",
+  };
+  function paintExecution() {
+    const active = new Map(runtimeBlocks.filter(b => b.command === scenario?.id &&
+      (!b.action || b.action === node(b.block)?.action)).map(b => [b.block, b]));
+    for (const card of blockLayer.children) {
+      const id = Number(card.dataset.block);
+      const block = active.get(id);
+      const state = block?.state || "";
+      const text = block?.error || blockLabels[state] || "";
+      card.dataset.execution = state;
+      card.classList.toggle("has-breakpoint", breakpoints.has(breakpointKey(scenario.id, id)));
+      let label = card.querySelector(".scenario-block__status");
+      if (text && !label) {
+        label = add("span", "", card);
+        label.className = "scenario-block__status";
+      }
+      if (label) {
+        label.hidden = !text;
+        if (label.textContent !== text) label.textContent = text;
+        label.title = text;
+      }
+    }
+  }
+
+  const pastRuns = el("cmd-past-runs");
+  async function refreshHistory() {
+    if (!pastRuns.open) return;
+    const pre = pastRuns.querySelector("pre");
+    try {
+      const records = await invoke("command_history");
+      const labels = {...blockLabels, interrupted: "Прервано при закрытии приложения"};
+      pre.textContent = records.map(record => {
+        const name = book.commands.find(c => c.id === record.command)?.name;
+        const steps = record.blocks.map(block => [
+          "№" + block.block, catalog.find(a => a.id === block.action)?.title,
+          labels[block.status], block.error || "", block.outputs.map(key =>
+            Object.hasOwn(block.results || {}, key) ? key + " = " + block.results[key] : key).join(", "),
+        ].filter(Boolean).join(" · "));
+        const end = record.finished === null ? "" : " · " + ((record.finished - record.started) / 1000) + " с";
+        return [new Date(record.started).toLocaleString() + end, name, labels[record.status], record.error, ...steps]
+          .filter(Boolean).join("\n");
+      }).join("\n\n") || "Пока нет запусков.";
+    } catch (error) {
+      pre.textContent = String(error);
+    }
+  }
+  pastRuns.ontoggle = refreshHistory;
+
+  async function control(method, args) {
+    try { await invoke(method, args); await journal(); }
+    catch (error) { showStatus(String(error), true); }
+  }
   async function journal() {
-    const j=await invoke("command_log");
-    const log=el("cmd-log");
-    const content=[j.status,...j.lines].join("\n");
-    if(content!==log.textContent){
-      log.textContent=content;
-      resultsPanel.open=false;
-      log.scrollTop=log.scrollHeight;
-    }
-    el("cmd-stop").disabled=!["Выполняется","Ожидает ввода"].includes(j.status);
-    el("cmd-question").hidden=!j.question;
-    if(j.question!==el("cmd-prompt").textContent){
-      el("cmd-prompt").textContent=j.question;
-      if(j.question){el("cmd-answer").focus();el("cmd-answer").scrollIntoView({block:"nearest"});}
-    }
-    const jobs=el("cmd-jobs");
-    if(jobs.dataset.ids!==String(j.processes)){
-      jobs.dataset.ids=String(j.processes);jobs.replaceChildren();
-      for(const pid of j.processes)add("button","Остановить процесс "+pid,jobs).onclick=()=>invoke("stop_command",{pid});
-    }
+    if (polling) return;
+    polling = true;
+    try {
+      const j = await invoke("command_log");
+      const log = el("cmd-log");
+      const content = [j.status,...j.lines].join("\n");
+      if (content !== log.textContent) {
+        log.textContent = content;
+        resultsPanel.open = false;
+        log.scrollTop = log.scrollHeight;
+        if (!["Выполняется", "Ожидает ввода", "Пауза"].includes(j.status)) void refreshHistory();
+      }
+      runtimeBlocks = j.blocks || [];
+      runtimeBusy = ["Выполняется", "Ожидает ввода", "Пауза"].includes(j.status);
+      paintExecution();
+      updateControls();
+      el("cmd-stop").disabled = !runtimeBusy;
+      debugging = j.debugging;
+      el("cmd-debug-controls").hidden = !debugging;
+      el("cmd-pause").disabled = j.status !== "Выполняется";
+      el("cmd-step").disabled = el("cmd-continue").disabled = j.status !== "Пауза";
+      el("cmd-question").hidden = !j.question;
+      if (j.question !== el("cmd-prompt").textContent) {
+        el("cmd-prompt").textContent = j.question;
+        if (j.question && !section.hidden) {
+          el("cmd-answer").focus();
+          el("cmd-answer").scrollIntoView({block:"nearest"});
+        }
+      }
+      const jobs = el("cmd-jobs");
+      const tasks = runtimeBlocks.filter(b => ["running", "paused"].includes(b.state));
+      const ids = JSON.stringify([j.processes, tasks.map(b => b.task)]);
+      if (jobs.dataset.ids !== ids) {
+        jobs.dataset.ids = ids;
+        jobs.replaceChildren();
+        for (const b of tasks) {
+          const label = book.commands.find(c => c.id === b.command)?.name || b.command;
+          add("button", "Остановить " + label + " · №" + b.block, jobs).onclick =
+            () => control("stop_command_block", {task: b.task});
+        }
+        for (const pid of j.processes) {
+          add("button", "Остановить процесс " + pid, jobs).onclick = () => control("stop_command", {pid});
+        }
+      }
+    } catch (error) {
+      showStatus(String(error), true);
+    } finally { polling = false; }
   }
   async function run(method,args) {
     el("cmd-history").open=true;
@@ -929,15 +1181,36 @@ function createScenarioEditor(invoke) {
     const text=el("cmd-answer").value;el("cmd-answer").value="";
     run("command_answer",{text});
   };
-  el("cmd-run").onclick = () => {
-    if (JSON.stringify(book) !== savedBook) {
+  function launch(debug) {
+    const saved = JSON.parse(savedBook);
+    const savedCommand = saved.commands.find(c => c.id === scenario.id);
+    // Compare the selected command and its callees, including a changed project mapping.
+    const pending = [scenario.id];
+    const seen = new Set();
+    let changed = encode(book.projects) !== encode(saved.projects);
+    while (!changed && pending.length) {
+      const id = pending.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const command = book.commands.find(c => c.id === id);
+      changed = !command || encode(command) !== encode(saved.commands.find(c => c.id === id));
+      if (!changed) pending.push(...command.blocks.filter(b => ["call", "repeat"].includes(b.action)).map(b => b.command));
+    }
+    if (!savedCommand || changed) {
       showStatus("Сохраните изменения перед запуском.", true);
       status.scrollIntoView({block:"nearest"});
       return;
     }
-    run("run_command", {id:scenario.id, values:manual.get(scenario.id)||{}});
-  };
-  el("cmd-stop").onclick=()=>invoke("stop_command",{pid:null});
+    const args = {id: scenario.id, values: manual.get(scenario.id) || {}};
+    if (debug) args.breakpoints = [...breakpoints.values()];
+    run(debug ? "debug_command" : "run_command", args);
+  }
+  el("cmd-run").onclick = () => launch(false);
+  el("cmd-debug").onclick = () => launch(true);
+  el("cmd-stop").onclick = () => control("stop_command", {pid:null});
+  for (const action of ["pause", "step", "continue"]) {
+    el("cmd-" + action).onclick = () => control("command_debug_control", {action});
+  }
   return {
     async open(){
       section.hidden=false;
@@ -947,8 +1220,26 @@ function createScenarioEditor(invoke) {
         if(!loaded){
           updateControls();
           ({book,catalog,apps}=await invoke("command_data"));
-          savedBook = JSON.stringify(book);
-          selectCommand(book.commands[0]);loaded=true;
+          savedBook = encode(book);
+          let recovered, recoveryError;
+          try {
+            const draft = JSON.parse(localStorage.getItem(draftKey));
+            if (draft?.book?.version === book.version && Array.isArray(draft.book.commands) &&
+                (draft.base === savedBook || window.confirm("Сохранённые команды изменились. Восстановить черновик?"))) {
+              recovered = draft;
+              current = {book: savedBook, id: book.commands[0]?.id};
+              book = draft.base === savedBook ? draft.book : mergeBook(JSON.parse(draft.base), draft.book, book);
+            } else if (draft) {
+              deferredDraft = true;
+            }
+          } catch (error) {
+            recoveryError = "Не удалось восстановить черновик. " + error;
+          }
+          selectCommand(book.commands.find(c => c.id === recovered?.id) || book.commands[0]);
+          checkpoint();
+          loaded = true;
+          if (recoveryError) showStatus(recoveryError, true);
+          else if (recovered) showStatus("Черновик восстановлен.");
         }
         await journal();
         clearInterval(poll);
@@ -956,6 +1247,7 @@ function createScenarioEditor(invoke) {
       }catch(e){showStatus(String(e),true);}
       finally{loading=false;updateControls();}
     },
-    close(){closeMenu();section.hidden=true;clearInterval(poll);}
+    confirmLeave,
+    close(){flushDraft();closeMenu();section.hidden=true;clearInterval(poll);}
   };
 }

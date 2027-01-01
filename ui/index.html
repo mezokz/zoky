@@ -264,6 +264,7 @@
             <button class="button button--quiet" id="scenario-add-trigger">Новая команда</button>
             <button class="button button--quiet" id="scenario-save">Сохранить</button>
             <button class="button button--primary" id="cmd-run">Запустить</button>
+            <button class="button button--quiet" id="cmd-debug">Отладка</button>
             <button class="button button--quiet" id="cmd-stop">Остановить</button>
           </header>
 
@@ -300,7 +301,13 @@
               <details id="cmd-history">
                 <summary>Журнал выполнения</summary>
                 <pre id="cmd-log"></pre>
+                <div class="scenarios__tools" id="cmd-debug-controls" hidden>
+                  <button class="button button--quiet" id="cmd-pause">Пауза</button>
+                  <button class="button button--quiet" id="cmd-step">Следующий шаг</button>
+                  <button class="button button--quiet" id="cmd-continue">Продолжить</button>
+                </div>
                 <div id="cmd-jobs"></div>
+                <details id="cmd-past-runs"><summary>История запусков</summary><pre></pre></details>
                 <details id="cmd-results"><summary>Результаты блоков</summary><pre></pre></details>
               </details>
               <form id="cmd-question" hidden>

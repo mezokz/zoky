@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
-use zoky_app::audio::{AudioServer, provision_audio_server, start_audio_server};
 use zoky_app::apps::{
-    InstalledApp, find_exact_app, find_matching_apps_with_confidence,
-    launch_installed_app, list_installed_apps,
+    InstalledApp, find_exact_app, find_matching_apps_with_confidence, launch_installed_app,
+    list_installed_apps,
 };
+use zoky_app::audio::{AudioServer, provision_audio_server, start_audio_server};
 use zoky_app::brain::{
     ActionSummary, AgentAction, allows_media, has_unspecified_target, request_parts,
 };
@@ -45,10 +45,7 @@ struct SttInstallState {
 
 enum PendingVoiceAction {
     Terminal(String),
-    CreateAndOpenFolder {
-        name: String,
-        file_manager: String,
-    },
+    CreateAndOpenFolder { name: String, file_manager: String },
 }
 
 struct ScenarioRun {
@@ -107,6 +104,10 @@ impl AppState {
         scenario_path: Result<PathBuf, String>,
     ) -> Self {
         let status = initial_status(&settings);
+        let engine = scenario_path
+            .as_deref()
+            .map(builder::Engine::with_history)
+            .unwrap_or_default();
         Self {
             settings: RwLock::new(settings),
             settings_error: Mutex::new(settings_error),
@@ -116,7 +117,7 @@ impl AppState {
             pending_clarification: Mutex::new(None),
             message_turn: AsyncMutex::new(()),
             scenario_path,
-            engine: Default::default(),
+            engine,
             legacy_mode: AtomicBool::new(
                 std::env::var("ZOKY_LEGACY_SCENARIOS").as_deref() == Ok("1"),
             ),
@@ -204,7 +205,10 @@ impl AppState {
         {
             Ok(server) => {
                 let base_url = server.base_url().to_owned();
-                let mut current = self.server.lock().unwrap_or_else(|error| error.into_inner());
+                let mut current = self
+                    .server
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 *current = Some(server);
                 self.set_status(LlmStatus::Ready {
                     base_url,
@@ -529,7 +533,9 @@ impl AppState {
 
         let state_for_server = Arc::clone(self);
         let ensure_task =
-            tauri::async_runtime::spawn(async move { state_for_server.ensure_audio_server().await });
+            tauri::async_runtime::spawn(
+                async move { state_for_server.ensure_audio_server().await },
+            );
 
         let level_app = app.clone();
         let record_token = Arc::clone(&token);
@@ -951,8 +957,7 @@ impl AppState {
                         "Уточните, какое из предложенных приложений закрыть.".to_owned(),
                     ))
                 } else {
-                    self.send_message_single(text, &[], voice, on_text)
-                        .await
+                    self.send_message_single(text, &[], voice, on_text).await
                 }
             } else {
                 // Ответ на уточнение: в модель уходит короткий фрагмент диалога.
@@ -978,9 +983,11 @@ impl AppState {
                     ))
                 } else if resuming_scenario && seeking && !is_explicit_seek_request(text) {
                     let request = format!("{original_verb} {text}");
-                    self.send_message_single(&request, &[], voice, on_text).await
+                    self.send_message_single(&request, &[], voice, on_text)
+                        .await
                 } else {
-                    self.send_message_single(text, &pending.history, voice, on_text).await
+                    self.send_message_single(text, &pending.history, voice, on_text)
+                        .await
                 }
             }
         } else if let Some(parts) = split_compound_request(text) {
@@ -992,10 +999,7 @@ impl AppState {
             let mut outcome: Result<(), String> = Ok(());
             for part in parts {
                 on_text("");
-                match self
-                    .send_message_single(part, &[], voice, on_text)
-                    .await
-                {
+                match self.send_message_single(part, &[], voice, on_text).await {
                     Ok(mut part_result) => {
                         if !part_result.reply.trim().is_empty() {
                             if !combined.reply.is_empty() {
@@ -1027,8 +1031,7 @@ impl AppState {
             }
             outcome.map(|()| combined)
         } else {
-            self.send_message_single(text, &[], voice, on_text)
-                .await
+            self.send_message_single(text, &[], voice, on_text).await
         };
 
         let result = match result {
@@ -1186,7 +1189,8 @@ impl AppState {
             if let Some(target) = default_close_target(&query, &settings, &apps) {
                 let Some(target) = target else {
                     return Ok(clarification_turn(
-                        "Не удалось определить приложение по умолчанию. Уточните его название.".to_owned(),
+                        "Не удалось определить приложение по умолчанию. Уточните его название."
+                            .to_owned(),
                     ));
                 };
                 return Ok(self.close_request_result(&target, text, &apps, Vec::new()));
@@ -1208,21 +1212,32 @@ impl AppState {
         let brain = Brain::new(client.with_thinking(settings.local.thinking));
         let app_context = format!(
             "\nПриложения по умолчанию: файлы/проводник — {}; браузер — {}; терминал — {}. Для открытия и закрытия используй эти названия.",
-            if file_manager.is_empty() { desktop::system_file_manager_name(&apps).unwrap_or_else(|| "системный файловый менеджер".to_owned()) } else { application_label(file_manager, &apps) },
-            if browser.is_empty() { desktop::system_browser_name(&apps).unwrap_or_else(|| "системный браузер".to_owned()) } else { application_label(browser, &apps) },
+            if file_manager.is_empty() {
+                desktop::system_file_manager_name(&apps)
+                    .unwrap_or_else(|| "системный файловый менеджер".to_owned())
+            } else {
+                application_label(file_manager, &apps)
+            },
+            if browser.is_empty() {
+                desktop::system_browser_name(&apps)
+                    .unwrap_or_else(|| "системный браузер".to_owned())
+            } else {
+                application_label(browser, &apps)
+            },
             if terminal.is_empty() {
                 desktop::automatic_terminal_name(|name| {
                     let path = std::env::var_os("PATH")?;
                     desktop::find_executable_in(name, &path)
-                }).unwrap_or_else(|| "не обнаружен".to_owned())
-            } else { application_label(terminal, &apps) }
+                })
+                .unwrap_or_else(|| "не обнаружен".to_owned())
+            } else {
+                application_label(terminal, &apps)
+            }
         );
         let context = if history.is_empty() {
             app_context
         } else {
-            format!(
-                "Пользователь отвечает на твой вопрос. Выполни исходный запрос.{app_context}"
-            )
+            format!("Пользователь отвечает на твой вопрос. Выполни исходный запрос.{app_context}")
         };
 
         let mut execute_action = |action: &AgentAction| -> Result<ActionSummary, String> {
@@ -1474,7 +1489,10 @@ fn desktop_turn(kind: &str, title: &str, reply: &str, result: Result<(), String>
 }
 
 fn asks_for_clarification(result: &TurnResult) -> bool {
-    result.actions.iter().any(|action| action.type_ == "ask" || action.needs_choice)
+    result
+        .actions
+        .iter()
+        .any(|action| action.type_ == "ask" || action.needs_choice)
 }
 
 fn clarification_turn(question: String) -> TurnResult {
@@ -2212,8 +2230,13 @@ fn folder_name(target: &str) -> (String, bool) {
 fn find_folder(name: &str, search: bool) -> Option<String> {
     let home = std::env::var("HOME").ok()?;
     let standard = match name {
-        "файлы" | "проводник" | "домашняя" | "домашнюю" | "домой" => return Some(home),
-        "файлы домашнем разделе" | "домашний раздел" => return Some(home),
+        "файлы" | "проводник" | "домашняя" | "домашнюю" | "домой" =>
+        {
+            return Some(home);
+        }
+        "файлы домашнем разделе" | "домашний раздел" => {
+            return Some(home);
+        }
         "загрузки" => "DOWNLOAD",
         "документы" => "DOCUMENTS",
         "музыка" | "музыку" => "MUSIC",
@@ -2221,7 +2244,11 @@ fn find_folder(name: &str, search: bool) -> Option<String> {
         "картинки" | "изображения" => "PICTURES",
         "рабочий стол" => "DESKTOP",
         "" => return Some(home),
-        _ => return search.then(|| search_folder(Path::new(&home), name, 3)).flatten(),
+        _ => {
+            return search
+                .then(|| search_folder(Path::new(&home), name, 3))
+                .flatten();
+        }
     };
     let output = Command::new("xdg-user-dir").arg(standard).output().ok()?;
     let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -2321,7 +2348,8 @@ fn set_volume(action: &AgentAction) -> Result<ActionSummary, String> {
 /// соседний трек, «+10»/«-10» — перемотка.
 fn playerctl_media_args(value: &str) -> Result<(Vec<String>, String), String> {
     let value = value.trim().to_lowercase();
-    if value.contains("предыдущ") || value.contains("прошл") || value.contains("previous") {
+    if value.contains("предыдущ") || value.contains("прошл") || value.contains("previous")
+    {
         return Ok((vec!["previous".to_owned()], "Предыдущий трек".to_owned()));
     }
     if value.contains("следующ") {
@@ -2332,7 +2360,10 @@ fn playerctl_media_args(value: &str) -> Result<(Vec<String>, String), String> {
             return Ok((vec!["pause".to_owned()], "Пауза".to_owned()));
         }
         "play" | "resume" | "продолжить" => {
-            return Ok((vec!["play".to_owned()], "Продолжаю воспроизведение".to_owned()));
+            return Ok((
+                vec!["play".to_owned()],
+                "Продолжаю воспроизведение".to_owned(),
+            ));
         }
         "next" => {
             return Ok((vec!["next".to_owned()], "Следующий трек".to_owned()));
@@ -2426,7 +2457,9 @@ pub(crate) fn detect_seek_request(text: &str) -> Option<String> {
 
     // «трек назад», «предыдущее видео» — это переключение, а не перемотка.
     let object = ["трек", "песн", "видео", "ролик"].iter().any(|s| has(s));
-    let other_task = ["найди", "открой", "поищи", "покажи"].iter().any(|s| has(s));
+    let other_task = ["найди", "открой", "поищи", "покажи"]
+        .iter()
+        .any(|s| has(s));
     let seconds_given = has("секунд") || has("сек") || has("минут");
     let parse_number = |word: &str| {
         if matches!(word, "полторы" | "полтора" | "полутора") {
@@ -2471,9 +2504,9 @@ pub(crate) fn detect_seek_request(text: &str) -> Option<String> {
         if let Some(value) = parse_number(word) {
             number = Some(number.unwrap_or(0.0) + value);
         } else if word.starts_with("минут") {
-            let minutes = number.take().or_else(|| {
-                matches!(*word, "минута" | "минуту").then_some(1.0)
-            })?;
+            let minutes = number
+                .take()
+                .or_else(|| matches!(*word, "минута" | "минуту").then_some(1.0))?;
             total += minutes * 60.0;
             found = true;
         } else if word.starts_with("сек") {
@@ -2538,7 +2571,9 @@ fn media_control(playerctl: &Path, value: &str) -> Result<ActionSummary, String>
         && let Some(seconds) = offset.strip_suffix('-').and_then(|s| s.parse::<f64>().ok())
         && let Ok(output) = Command::new(playerctl).arg("position").output()
         && output.status.success()
-        && let Ok(now) = String::from_utf8_lossy(&output.stdout).trim().parse::<f64>()
+        && let Ok(now) = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<f64>()
         && now.is_finite()
     {
         *offset = format_seek_seconds((now - seconds).max(0.0));
@@ -2557,8 +2592,9 @@ fn media_control(playerctl: &Path, value: &str) -> Result<ActionSummary, String>
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         if stderr.contains("no players found") {
-            return Err("активный плеер не найден. Запустите воспроизведение в приложении."
-                .to_owned());
+            return Err(
+                "активный плеер не найден. Запустите воспроизведение в приложении.".to_owned(),
+            );
         }
         return Err("playerctl не смог управлять плеером.".to_owned());
     }
@@ -2644,7 +2680,9 @@ fn create_and_open_folder_turn(name: &str, file_manager: &str) -> TurnResult {
     let result = std::env::var_os("HOME")
         .ok_or_else(|| "Не найдена домашняя папка.".to_owned())
         .and_then(|home| {
-            create_and_open_folder(Path::new(&home), name, |path| open_folder(path, file_manager))
+            create_and_open_folder(Path::new(&home), name, |path| {
+                open_folder(path, file_manager)
+            })
         });
     match result {
         Ok(summary) => TurnResult {
@@ -3024,7 +3062,9 @@ mod tests {
             ("терминал", "Konsole"),
         ] {
             assert_eq!(
-                default_close_target(request, &settings, &apps).flatten().as_deref(),
+                default_close_target(request, &settings, &apps)
+                    .flatten()
+                    .as_deref(),
                 Some(expected),
                 "request: {request}"
             );
@@ -3037,8 +3077,12 @@ mod tests {
         ] {
             let query = detect_close_app_request(request).expect("direct close request");
             assert_eq!(
-                default_close_target(&query, &settings, &apps).flatten().as_deref(),
-                default_close_target(alias, &settings, &apps).flatten().as_deref(),
+                default_close_target(&query, &settings, &apps)
+                    .flatten()
+                    .as_deref(),
+                default_close_target(alias, &settings, &apps)
+                    .flatten()
+                    .as_deref(),
                 "request: {request}"
             );
         }
@@ -3049,7 +3093,10 @@ mod tests {
     fn generic_close_requests_ask_when_default_app_cannot_be_resolved() {
         let settings = Settings::default();
         assert_eq!(default_close_target("браузер", &settings, &[]), Some(None));
-        assert_eq!(default_close_target("проводник", &settings, &[]), Some(None));
+        assert_eq!(
+            default_close_target("проводник", &settings, &[]),
+            Some(None)
+        );
     }
 
     #[test]
@@ -3118,9 +3165,21 @@ fi
             ("Перемотай на 1.5 минуты.", false, "position 90+\n"),
             ("Перемотай на полторы минуты", true, "position 90+\n"),
             ("Перемотай на 90 секунд", true, "position 90+\n"),
-            ("Перемотай на девяносто секунд вперёд", true, "position 90+\n"),
-            ("Пожалуйста, перемотай на 1, 5 минуты", true, "position 90+\n"),
-            ("Перемотай назад на полторы минуты", true, "position\nposition 35.75\n"),
+            (
+                "Перемотай на девяносто секунд вперёд",
+                true,
+                "position 90+\n",
+            ),
+            (
+                "Пожалуйста, перемотай на 1, 5 минуты",
+                true,
+                "position 90+\n",
+            ),
+            (
+                "Перемотай назад на полторы минуты",
+                true,
+                "position\nposition 35.75\n",
+            ),
             ("Отмотай на 200 секунд", false, "position\nposition 0\n"),
         ];
         for (text, voice, expected) in cases {
@@ -3143,7 +3202,12 @@ fi
             .await
             .unwrap();
         assert!(asks_for_clarification(&result));
-        assert!(state.send_message("Как перемотать на 90 секунд?", false, |_| {}).await.is_err());
+        assert!(
+            state
+                .send_message("Как перемотать на 90 секунд?", false, |_| {})
+                .await
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(&log).unwrap(), "");
 
         assert!(media_control(&state.playerctl, "pause").unwrap().ok);
@@ -3186,15 +3250,23 @@ fi
                     }}
                 ],"connections":[{"from":1,"to":2}]
             }]
-        })).unwrap();
+        }))
+        .unwrap();
         builder::save(&path, &book).unwrap();
         let _busy = state.message_turn.lock().await;
         let hits = book.matches("скажи Мой Проект").unwrap();
-        let manual = state.engine.start(book, hits, state.command_settings()).await.unwrap();
+        let manual = state
+            .engine
+            .start(book, hits, state.command_settings())
+            .await
+            .unwrap();
         assert!(manual.contains("Вы сказали Мой Проект"));
         for voice in [false, true] {
             let turn = state.send_message("скажи Мой Проект", voice, |_| {});
-            let result = tokio::time::timeout(Duration::from_secs(2), turn).await.unwrap().unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(2), turn)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(manual, result.reply);
         }
         fs::remove_dir_all(dir).unwrap();
@@ -3289,7 +3361,11 @@ printf '%s\n' "$*" >> "$0.calls"
         let state = scenario_state(&dir);
         install_test_scenario(
             &state,
-            &["Перемотай на 5 секунд", "Перемотай на 7 секунд", "Перемотай на 2 секунды"],
+            &[
+                "Перемотай на 5 секунд",
+                "Перемотай на 7 секунд",
+                "Перемотай на 2 секунды",
+            ],
         );
         let mut scenario = state.list_scenarios().unwrap();
         scenario.blocks.rotate_left(1);
@@ -3307,7 +3383,10 @@ printf '%s\n' "$*" >> "$0.calls"
         scenario.connections.push(Connection { from: 4, to: 5 });
         state.save_scenario(scenario).unwrap();
 
-        let result = state.send_message("Сценарий проверки", true, |_| {}).await.unwrap();
+        let result = state
+            .send_message("Сценарий проверки", true, |_| {})
+            .await
+            .unwrap();
         assert_eq!(result.reply, "Сценарий выполнен.");
         assert_eq!(result.actions.len(), 3);
         assert_eq!(
@@ -3433,7 +3512,8 @@ printf '%s\n' "$*" >> "$0.calls"
                     .collect::<Vec<_>>();
                 assert_eq!(users, [expected]);
 
-                let delta = serde_json::json!({"choices":[{"delta":{"content":answer.to_string()}}]});
+                let delta =
+                    serde_json::json!({"choices":[{"delta":{"content":answer.to_string()}}]});
                 let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3451,7 +3531,8 @@ printf '%s\n' "$*" >> "$0.calls"
                     request_line.clear();
                     assert_ne!(reader.read_line(&mut request_line).await.unwrap(), 0);
                 }
-                let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let response =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                 stream.write_all(response.as_bytes()).await.unwrap();
                 stream.shutdown().await.unwrap();
             }
@@ -3466,7 +3547,10 @@ printf '%s\n' "$*" >> "$0.calls"
         let mut state = scenario_state(&dir);
         let commands = ["ютуб про еду", "открыть домашнюю папку"];
         let model_turns = [
-            (commands[0], json!({"action":"search_youtube","query":"еда"})),
+            (
+                commands[0],
+                json!({"action":"search_youtube","query":"еда"}),
+            ),
             (commands[1], json!({"action":"open","target":"домашняя"})),
         ];
         let turns = model_turns.iter().cycle().take(4).cloned().collect();
@@ -3503,7 +3587,10 @@ printf '%s\n' "$*" >> "$0.calls"
         let dir = crate::tests::scratch_dir();
         let state = scenario_state(&dir);
         install_test_scenario(&state, &["Перемотай на 5 секунд и перемотай на 7 секунд"]);
-        let result = state.send_message("Сценарий проверки", false, |_| {}).await.unwrap();
+        let result = state
+            .send_message("Сценарий проверки", false, |_| {})
+            .await
+            .unwrap();
         assert_eq!(result.reply, "Сценарий выполнен.");
         assert_eq!(
             fs::read_to_string(dir.join("playerctl.calls")).unwrap(),
@@ -3562,7 +3649,10 @@ printf '%s\n' "$*" >> "$0.calls"
     #[test]
     fn encodes_and_normalizes_urls() {
         assert_eq!(urlencode("a b"), "a%20b");
-        assert_eq!(normalize_url("pinterest.com").unwrap(), "https://pinterest.com");
+        assert_eq!(
+            normalize_url("pinterest.com").unwrap(),
+            "https://pinterest.com"
+        );
     }
 
     #[test]
@@ -3588,11 +3678,17 @@ printf '%s\n' "$*" >> "$0.calls"
     fn understands_seek_requests() {
         let seek = |text| detect_seek_request(text);
         assert_eq!(seek("промотай трек на 20 секунд").as_deref(), Some("+20"));
-        assert_eq!(seek("Промотай трек на 20 секунд вперёд.").as_deref(), Some("+20"));
+        assert_eq!(
+            seek("Промотай трек на 20 секунд вперёд.").as_deref(),
+            Some("+20")
+        );
         assert_eq!(seek("назад на 10 секунд").as_deref(), Some("-10"));
         assert_eq!(seek("отмотай на минуту").as_deref(), Some("-60"));
         assert_eq!(seek("перемотай на двадцать пять").as_deref(), Some("+25"));
-        assert_eq!(seek("верни трек на 20 секунд назад").as_deref(), Some("-20"));
+        assert_eq!(
+            seek("верни трек на 20 секунд назад").as_deref(),
+            Some("-20")
+        );
         assert_eq!(seek("перемотай назад").as_deref(), Some("-10"));
         assert_eq!(seek("следующий трек").as_deref(), Some("next"));
         assert_eq!(seek("промотай трек назад").as_deref(), Some("previous"));

@@ -1,8 +1,99 @@
 use super::*;
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use zoky_app::config::Settings;
 
+#[derive(Clone)]
+pub(super) struct Cancellation {
+    signal: watch::Sender<bool>,
+    parent: Option<Arc<Cancellation>>,
+}
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self {
+            signal: watch::channel(false).0,
+            parent: None,
+        }
+    }
+}
+impl Cancellation {
+    fn child(&self) -> Self {
+        Self {
+            parent: Some(Arc::new(self.clone())),
+            ..Self::default()
+        }
+    }
+    fn stop(&self) {
+        self.signal.send_replace(true);
+    }
+    fn stopped(&self) -> bool {
+        *self.signal.borrow() || self.parent.as_ref().is_some_and(|p| p.stopped())
+    }
+    pub fn check(&self) -> std::io::Result<()> {
+        self.commit(|| Ok(()))
+    }
+    pub fn commit<T>(&self, work: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        fn guarded<T>(
+            token: &Cancellation,
+            work: &mut dyn FnMut() -> std::io::Result<T>,
+        ) -> std::io::Result<T> {
+            let stopped = token.signal.borrow();
+            if *stopped {
+                return Err(std::io::Error::other("Остановлено."));
+            }
+            if let Some(parent) = &token.parent {
+                guarded(parent, work)
+            } else {
+                work()
+            }
+        }
+        let mut work = Some(work);
+        guarded(self, &mut || work.take().unwrap()())
+    }
+    async fn wait(&self) {
+        let own = async {
+            let _ = self.signal.subscribe().wait_for(|stopped| *stopped).await;
+        };
+        if let Some(parent) = &self.parent {
+            tokio::select! { _ = own => {}, _ = Box::pin(parent.wait()) => {} }
+        } else {
+            own.await;
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct BlockState {
+    task: u64,
+    command: String,
+    block: u32,
+    action: String,
+    state: &'static str,
+    error: String,
+    outputs: Vec<String>,
+    #[serde(skip)]
+    safe_results: Values,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Breakpoint {
+    command: String,
+    block: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebugMode {
+    Running,
+    Pause,
+    Paused,
+    Step,
+    Continue,
+}
+
+struct Debugger {
+    points: Vec<Breakpoint>,
+    mode: DebugMode,
+    wake: watch::Sender<u64>,
+}
 type Reply = oneshot::Sender<String>;
 #[derive(Default, Serialize, Clone)]
 pub struct Journal {
@@ -12,26 +103,82 @@ pub struct Journal {
     #[serde(skip)]
     results: Values,
     processes: Vec<u32>,
+    blocks: Vec<BlockState>,
+    debugging: bool,
+}
+#[derive(Clone)]
+struct Active {
+    cancel: Cancellation,
+    done: Cancellation,
+}
+impl Active {
+    fn new(cancel: Cancellation) -> Self {
+        Self {
+            cancel,
+            done: Cancellation::default(),
+        }
+    }
 }
 #[derive(Default)]
 struct Session {
     log: Journal,
     answer: Option<oneshot::Sender<(String, Reply)>>,
-    cancel: Option<oneshot::Sender<()>>,
-    jobs: HashMap<u32, oneshot::Sender<()>>,
+    cancel: Option<Cancellation>,
+    completion: Option<Cancellation>,
+    jobs: HashMap<u32, Active>,
+    tasks: HashMap<u64, Active>,
+    next_task: u64,
+    debugger: Option<Debugger>,
 }
 #[derive(Default, Clone)]
-pub struct Engine(Arc<Mutex<Session>>);
+pub struct Engine(Arc<Mutex<Session>>, Option<Arc<PathBuf>>);
 pub(super) struct Run {
     engine: Engine,
     reply: Option<Reply>,
-    book: Book,
-    cat: Vec<catalog::Action>,
+    book: Arc<Book>,
+    cat: Arc<Vec<catalog::Action>>,
     pub settings: Settings,
     budget: usize,
-    pub service: Option<oneshot::Receiver<Result<()>>>,
+    cancel: Cancellation,
+    pub service: Option<(u32, oneshot::Receiver<Result<()>>)>,
+    pub undo: Vec<actions::Undo>,
+    irreversible: Arc<Mutex<Vec<String>>>,
+    spawned: Vec<u32>,
+    selected: Option<String>,
 }
 impl Engine {
+    pub fn with_history(path: &Path) -> Self {
+        Self(
+            Arc::default(),
+            Some(Arc::new(path.with_file_name("command-history"))),
+        )
+    }
+
+    pub async fn history(&self) -> Result<Vec<history::Record>> {
+        let Some(path) = self.1.clone() else {
+            return Ok(Vec::new());
+        };
+        tokio::task::spawn_blocking(move || history::read(&path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Не удалось прочитать историю запусков. {e}"))
+    }
+
+    pub async fn stop_and_wait(&self) {
+        let completion = self.request_stop();
+        if let Some(done) = completion {
+            done.wait().await;
+        }
+    }
+
+    fn request_stop(&self) -> Option<Cancellation> {
+        let s = self.0.lock().unwrap();
+        if let Some(cancel) = &s.cancel {
+            cancel.stop();
+        }
+        s.completion.clone()
+    }
+
     pub fn journal(&self) -> Journal {
         let s = self.0.lock().unwrap();
         Journal {
@@ -39,6 +186,8 @@ impl Engine {
             lines: s.log.lines.clone(),
             question: s.log.question.clone(),
             processes: s.jobs.keys().copied().collect(),
+            blocks: s.log.blocks.clone(),
+            debugging: s.debugger.is_some(),
             ..Default::default()
         }
     }
@@ -46,24 +195,73 @@ impl Engine {
         self.0.lock().unwrap().log.results.clone()
     }
     pub fn stop(&self, pid: Option<u32>) {
-        let mut s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap();
         if let Some(pid) = pid {
-            if let Some(tx) = s.jobs.remove(&pid) {
-                let _ = tx.send(());
+            if let Some(job) = s.jobs.get(&pid) {
+                job.cancel.stop();
             }
-        } else if let Some(tx) = s.cancel.take() {
-            let _ = tx.send(());
+        } else if let Some(cancel) = &s.cancel {
+            cancel.stop();
         }
+    }
+
+    pub async fn stop_job(&self, pid: u32) {
+        let job = self.0.lock().unwrap().jobs.get(&pid).cloned();
+        if let Some(job) = job {
+            job.cancel.stop();
+            job.done.wait().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.stop_and_wait().await;
+        let jobs: Vec<_> = self.0.lock().unwrap().jobs.values().cloned().collect();
+        for job in &jobs {
+            job.cancel.stop();
+        }
+        for job in jobs {
+            job.done.wait().await;
+        }
+    }
+
+    pub async fn stop_block(&self, task: u64) -> Result<()> {
+        let task = {
+            let session = self.0.lock().unwrap();
+            let task = session.tasks.get(&task).ok_or("Блок уже завершён.")?;
+            task.cancel.stop();
+            task.clone()
+        };
+        task.done.wait().await;
+        Ok(())
+    }
+    pub fn set_breakpoints(&self, points: Vec<Breakpoint>) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        s.debugger.as_mut().ok_or("Нет сеанса отладки.")?.points = points;
+        Ok(())
+    }
+
+    pub fn debug(&self, action: &str) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        let dbg = s.debugger.as_mut().ok_or("Нет сеанса отладки.")?;
+        dbg.mode = match (action, dbg.mode) {
+            ("pause", DebugMode::Running) => DebugMode::Pause,
+            ("step", DebugMode::Paused) => DebugMode::Step,
+            ("continue", DebugMode::Paused) => DebugMode::Continue,
+            _ => return Err("Действие недоступно в текущем состоянии отладки.".into()),
+        };
+        dbg.wake.send_modify(|signal| *signal += 1);
+        Ok(())
     }
     pub async fn resume(&self, text: &str) -> Option<Result<String>> {
         let (tx, rx) = oneshot::channel();
+        if text.to_lowercase() == "отмена"
+            && let Some(done) = self.request_stop()
+        {
+            done.wait().await;
+            return Some(Ok("Остановлено".into()));
+        }
         {
             let mut s = self.0.lock().unwrap();
-            if text.to_lowercase() == "отмена" && s.cancel.is_some() {
-                drop(s);
-                self.stop(None);
-                return Some(Ok("Остановлено".into()));
-            }
             let answer = s.answer.take()?;
             s.log.status = "Выполняется".into();
             s.log.question.clear();
@@ -72,58 +270,157 @@ impl Engine {
         Some(rx.await.map_err(|_| "Остановлено".into()))
     }
     pub async fn start(&self, book: Book, hits: Vec<Hit>, settings: Settings) -> Result<String> {
+        self.start_with_debug(book, hits, settings, None).await
+    }
+    pub async fn start_with_debug(
+        &self,
+        book: Book,
+        hits: Vec<Hit>,
+        settings: Settings,
+        debug: Option<Vec<Breakpoint>>,
+    ) -> Result<String> {
         book.validate()?;
         if hits.is_empty() {
             return Err("Команда не найдена.".into());
         }
         let (tx, rx) = oneshot::channel();
-        let (cancel, stopped) = oneshot::channel();
+        let cancel = Cancellation::default();
+        let completion = Cancellation::default();
         {
             let mut s = self.0.lock().unwrap();
-            if s.cancel.is_some()
-                || matches!(s.log.status.as_str(), "Выполняется" | "Ожидает ввода")
-            {
+            if s.completion.is_some() {
                 return Err("Сначала завершите текущую команду.".into());
             }
             s.log = Journal {
                 status: "Выполняется".into(),
                 ..Default::default()
             };
-            s.cancel = Some(cancel);
+            s.cancel = Some(cancel.clone());
+            s.completion = Some(completion.clone());
+            s.debugger = debug.map(|points| Debugger {
+                points,
+                mode: DebugMode::Pause,
+                wake: watch::channel(0).0,
+            });
         }
         let mut run = Run {
             engine: self.clone(),
             reply: Some(tx),
-            book,
-            cat: catalog(),
+            book: Arc::new(book),
+            cat: Arc::new(catalog()),
             settings,
             budget: 1000,
+            cancel,
             service: None,
+            undo: Vec::new(),
+            irreversible: Arc::default(),
+            spawned: Vec::new(),
+            selected: None,
         };
         tokio::spawn(async move {
-            let result = tokio::select! {biased; _=stopped=>None,v=run.execute(hits)=>Some(v)};
-            let mut s = run.engine.0.lock().unwrap();
-            s.cancel = None;
-            s.answer = None;
-            s.log.question.clear();
-            let (status, msg) = match result {
-                None => ("Остановлено", String::new()),
-                Some(Err(e)) => ("Ошибка", e),
-                Some(Ok(outputs)) => (
-                    "Выполнено",
-                    if outputs.is_empty() {
-                        s.log.lines.last().cloned().unwrap_or_default()
-                    } else {
-                        format_values(&outputs)
-                    },
+            let opened = if let Some(path) = run.engine.1.clone() {
+                tokio::task::spawn_blocking(move || history::Entry::start(&path))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|entry| entry.map(Some).map_err(|e| e.to_string()))
+            } else {
+                Ok(None)
+            };
+            let (mut entry, result) = match opened {
+                Ok(entry) => (entry, run.execute(hits).await),
+                Err(e) => (
+                    None,
+                    Err(format!("Не удалось сохранить начало запуска. {e}")),
                 ),
             };
-            s.log.status = status.into();
-            if !msg.is_empty() && status == "Ошибка" {
-                s.log.lines.push(msg.clone())
+            let stopped = {
+                let mut s = run.engine.0.lock().unwrap();
+                s.cancel = None;
+                run.cancel.stopped()
+            };
+            if result.is_err() || stopped {
+                run.rollback(0, 0).await;
+                let irreversible = run.irreversible.lock().unwrap().join(", ");
+                if !irreversible.is_empty() {
+                    run.log(format!(
+                        "Действия без автоматического отката: {irreversible}"
+                    ));
+                }
             }
+            let (status, code, message) = {
+                let mut s = run.engine.0.lock().unwrap();
+                s.debugger = None;
+                for (_, task) in s.tasks.drain() {
+                    task.done.stop();
+                }
+                s.answer = None;
+                s.log.question.clear();
+                let (status, code, message) = match result {
+                    _ if stopped => ("Остановлено", "cancelled", String::new()),
+                    Err(e) => ("Ошибка", "error", e),
+                    Ok(outputs) => (
+                        "Выполнено",
+                        "done",
+                        if outputs.is_empty() {
+                            s.log.lines.last().cloned().unwrap_or_default()
+                        } else {
+                            format_values(&outputs)
+                        },
+                    ),
+                };
+                if code == "error" {
+                    s.log.lines.push(message.clone());
+                }
+                if let Some(entry) = &mut entry {
+                    entry.record.command = run.selected.take();
+                    entry.record.status = code.into();
+                    entry.record.finished = Some(history::now());
+                    entry.record.error =
+                        (code == "error").then(|| "Не удалось выполнить команду.".into());
+                    // Dynamic text stays in memory. Persist catalog output names,
+                    // allowlisted status values and fixed diagnostics.
+                    entry.record.blocks = s
+                        .log
+                        .blocks
+                        .iter()
+                        .map(|b| history::Block {
+                            command: b.command.clone(),
+                            block: b.block,
+                            status: b.state.into(),
+                            outputs: b.outputs.clone(),
+                            results: b.safe_results.clone(),
+                            action: b.action.clone(),
+                            error: (b.state == "error")
+                                .then(|| history::diagnostic(&b.error).into()),
+                        })
+                        .collect();
+                }
+                (status, code, message)
+            };
+            let persistence_error = if let Some(entry) = entry {
+                match tokio::task::spawn_blocking(move || entry.persist()).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                }
+            } else {
+                None
+            };
+            let mut s = run.engine.0.lock().unwrap();
+            s.log.status = status.into();
+            if let Some(error) = persistence_error {
+                s.log
+                    .lines
+                    .push(format!("Не удалось сохранить итог запуска. {error}"));
+            }
+            s.completion = None;
+            completion.stop();
             if let Some(tx) = run.reply.take() {
-                let _ = tx.send(format!("{status}. {msg}"));
+                let _ = tx.send(if code == "cancelled" {
+                    status.into()
+                } else {
+                    format!("{status}. {message}")
+                });
             }
         });
         rx.await.map_err(|_| "Выполнение прервано.".into())
@@ -136,6 +433,12 @@ fn format_values(v: &Values) -> String {
         .join("\n")
 }
 impl Run {
+    pub fn stop_token(&self) -> Cancellation {
+        self.cancel.clone()
+    }
+    pub fn mark_irreversible(&self, title: &str) {
+        self.irreversible.lock().unwrap().push(title.into());
+    }
     pub fn log(&self, line: String) {
         self.engine.0.lock().unwrap().log.lines.push(line)
     }
@@ -145,11 +448,12 @@ impl Run {
         timeout: Option<std::time::Duration>,
     ) -> u32 {
         let pid = child.id().unwrap();
-        let (tx, rx) = oneshot::channel();
-        self.engine.0.lock().unwrap().jobs.insert(pid, tx);
+        let job = Active::new(Cancellation::default());
+        self.engine.0.lock().unwrap().jobs.insert(pid, job.clone());
         let engine = Arc::downgrade(&self.engine.0);
         let (exit, result) = oneshot::channel();
-        self.service = Some(result);
+        self.service = Some((pid, result));
+        self.spawned.push(pid);
         tokio::spawn(async move {
             let expire = async {
                 if let Some(t) = timeout {
@@ -168,14 +472,16 @@ impl Run {
                         Err(e)=>Err(format!("Не удалось дождаться процесса {pid}. {e}"))
                     }
                 },
-                _=rx=>Err(format!("Процесс {pid} остановлен.")),
+                _=job.cancel.wait()=>Err(format!("Процесс {pid} остановлен.")),
                 _=expire=>Err(format!("Истекло время работы процесса {pid}."))
             };
-            let _ = exit.send(outcome);
             drop(group);
+            let _ = child.wait().await;
+            let _ = exit.send(outcome);
             if let Some(e) = engine.upgrade() {
                 e.lock().unwrap().jobs.remove(&pid);
             }
+            job.done.stop();
         });
         pid
     }
@@ -188,9 +494,21 @@ impl Run {
             s.log.status = "Ожидает ввода".into();
             s.log.question = q.into();
             s.answer = Some(tx);
-            let _ = self.reply.take().unwrap().send(q.into());
+            if let Some(reply) = self.reply.take() {
+                let _ = reply.send(q.into());
+            }
         }
-        let (value, reply) = rx.await.map_err(|_| "Остановлено")?;
+        let (value, reply) = tokio::select! {
+            biased;
+            _ = self.cancel.wait() => {
+                let mut s = self.engine.0.lock().unwrap();
+                s.answer = None;
+                s.log.question.clear();
+                s.log.status = "Выполняется".into();
+                return Err("Остановлено.".into());
+            },
+            answer = rx => answer.map_err(|_| "Остановлено")?,
+        };
         self.reply = Some(reply);
         Ok(value)
     }
@@ -368,13 +686,193 @@ impl Run {
                 p.is_absolute()
                     && match kind {
                         "file" => p.is_file(),
-                        "path" => p.exists(),
+                        "path" => p.symlink_metadata().is_ok(),
                         _ => p.is_dir(),
                     }
             })
             .map(|p| p.display().to_string())
             .collect()
     }
+    async fn rollback(&mut self, mark: usize, job_mark: usize) {
+        let jobs = self.spawned.split_off(job_mark);
+        if self
+            .service
+            .as_ref()
+            .is_some_and(|(pid, _)| jobs.contains(pid))
+        {
+            self.service = None;
+        }
+        for pid in &jobs {
+            self.engine.stop(Some(*pid));
+        }
+        for pid in jobs {
+            self.engine.stop_job(pid).await;
+        }
+        // Wait for each inverse operation before undoing the preceding action.
+        for undo in self.undo.split_off(mark).into_iter().rev() {
+            match tokio::task::spawn_blocking(move || undo.apply()).await {
+                Ok(Ok(())) => self.log("Изменение отменено.".into()),
+                Ok(Err(e)) => self.log(format!("Не удалось отменить изменение. {e}")),
+                Err(e) => self.log(format!("Откат прерван. {e}")),
+            }
+        }
+    }
+
+    async fn debug_gate(&self, command: &str, block: u32, task: u64) -> Result<()> {
+        loop {
+            let mut wake = {
+                let mut s = self.engine.0.lock().unwrap();
+                let Some(dbg) = s.debugger.as_mut() else {
+                    return Ok(());
+                };
+                let should_pause = dbg.mode == DebugMode::Pause
+                    || dbg.mode == DebugMode::Running
+                        && dbg
+                            .points
+                            .iter()
+                            .any(|p| p.command == command && p.block == block);
+                if should_pause {
+                    dbg.mode = DebugMode::Paused;
+                }
+                match dbg.mode {
+                    DebugMode::Running => return Ok(()),
+                    DebugMode::Continue | DebugMode::Step => {
+                        dbg.mode = if dbg.mode == DebugMode::Step {
+                            DebugMode::Pause
+                        } else {
+                            DebugMode::Running
+                        };
+                        s.log.status = "Выполняется".into();
+                        s.log
+                            .blocks
+                            .iter_mut()
+                            .find(|block| block.task == task)
+                            .unwrap()
+                            .state = "running";
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                let wake = dbg.wake.subscribe();
+                s.log.status = "Пауза".into();
+                s.log
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.task == task)
+                    .unwrap()
+                    .state = "paused";
+                wake
+            };
+            tokio::select! {
+                biased;
+                _ = self.cancel.wait() => {
+                    self.engine.0.lock().unwrap().log.status = "Выполняется".into();
+                    return Err("Остановлено.".into());
+                },
+                _ = wake.changed() => {},
+            }
+        }
+    }
+
+    fn register_block(&mut self, command: &Command, block: u32) -> Result<(u64, Cancellation)> {
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or("Превышен предел в 1000 шагов.")?;
+        let token = self.cancel.child();
+        let mut s = self.engine.0.lock().unwrap();
+        s.next_task += 1;
+        let task = s.next_task;
+        s.log.blocks.push(BlockState {
+            task,
+            command: command.id.clone(),
+            block,
+            action: command.node(block).action.clone(),
+            state: "running",
+            error: String::new(),
+            outputs: Vec::new(),
+            safe_results: Values::new(),
+        });
+        s.tasks.insert(task, Active::new(token.clone()));
+        Ok((task, token))
+    }
+
+    fn finish_block(
+        &self,
+        task: u64,
+        c: &Command,
+        a: &catalog::Action,
+        token: &Cancellation,
+        outcome: Result<Values>,
+        results: &mut Values,
+    ) -> Result<&'static str> {
+        let mut s = self.engine.0.lock().unwrap();
+        let state = &mut s
+            .log
+            .blocks
+            .iter_mut()
+            .find(|block| block.task == task)
+            .unwrap();
+        let id = state.block;
+        let title = format!("{} · №{id} {}", c.name, a.title);
+        match outcome {
+            Ok(out) => {
+                state.state = "done";
+                state.safe_results = history::safe_results(&a.id, &out);
+                state.outputs = a
+                    .outputs
+                    .iter()
+                    .filter(|f| out.contains_key(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect();
+                let route = match out.get("condition").map(String::as_str) {
+                    Some("true") if a.id == "branch" => "yes",
+                    Some("false") if a.id == "branch" => "no",
+                    _ => "",
+                };
+                let msg = if a.external_request() {
+                    "Запрос отправлен"
+                } else {
+                    "Выполнено"
+                };
+                s.log.lines.push(format!(
+                    "{title} — {msg} {}",
+                    format_values(&out).chars().take(500).collect::<String>()
+                ));
+                for (name, value) in out {
+                    s.log
+                        .results
+                        .insert(format!("{}.{id}.{name}", c.id), value.clone());
+                    results.insert(format!("{id}.{name}"), value);
+                }
+                Ok(route)
+            }
+            Err(error) => {
+                state.state = if token.stopped() {
+                    "cancelled"
+                } else {
+                    "error"
+                };
+                state.error = error.clone();
+                let error = format!("{title} — {error}");
+                if self.cancel.stopped()
+                    || c.connections
+                        .iter()
+                        .any(|e| e.from == id && e.when == "error")
+                {
+                    s.log.lines.push(error);
+                    Ok("error")
+                } else if token.stopped() {
+                    // Individual cancellation skips this branch and leaves other branches active.
+                    s.log.lines.push(error);
+                    Ok("cancelled")
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     async fn execute(&mut self, hits: Vec<Hit>) -> Result<Values> {
         let i = if hits.len() == 1 {
             0
@@ -389,8 +887,68 @@ impl Run {
             .await?
         };
         let hit = &hits[i];
+        self.selected = Some(hit.id.clone());
         self.call(&hit.id, hit.values.clone()).await
     }
+    fn preflight_command(
+        &mut self,
+        command: &Command,
+        inputs: &Values,
+        order: &[u32],
+    ) -> Result<()> {
+        let mut expected = HashSet::from([command.root]);
+        for id in order.iter().copied() {
+            if !expected.contains(&id) {
+                continue;
+            }
+            self.cancel.check().map_err(|e| e.to_string())?;
+            if command
+                .connections
+                .iter()
+                .any(|e| e.from == id && e.when == "error")
+            {
+                continue;
+            }
+            if id != command.root {
+                let b = command.node(id);
+                let a = self.cat.iter().find(|a| a.id == b.action).unwrap().clone();
+                let known = b
+                    .fields
+                    .iter()
+                    .filter_map(|(key, source)| {
+                        let value = match source.source.as_str() {
+                            "input" => inputs.get(&source.value)?,
+                            "output" => return None,
+                            _ => &source.value,
+                        };
+                        Some((key.clone(), value.clone()))
+                    })
+                    .collect();
+                let result = if a.unavailable.is_empty() {
+                    a.check_static(&known)
+                } else {
+                    Err(a.unavailable.clone())
+                };
+                if let Err(e) = result {
+                    let (task, token) = self.register_block(command, id)?;
+                    let running = self.engine.0.lock().unwrap().tasks.remove(&task).unwrap();
+                    let outcome =
+                        self.finish_block(task, command, &a, &token, Err(e), &mut Values::new());
+                    running.done.stop();
+                    return outcome.map(|_| ());
+                }
+            }
+            expected.extend(
+                command
+                    .connections
+                    .iter()
+                    .filter(|e| e.from == id && e.when.is_empty())
+                    .map(|e| e.to),
+            );
+        }
+        Ok(())
+    }
+
     async fn call(&mut self, id: &str, mut inputs: Values) -> Result<Values> {
         let c = self.book.get(id)?.clone();
         if inputs
@@ -408,84 +966,127 @@ impl Run {
             inputs.insert(f.name.clone(), v);
         }
         let mut results = Values::new();
+        let mut pending = c.order()?;
+        self.preflight_command(&c, &inputs, &pending)?;
+        pending.retain(|id| *id != c.root);
+        let mut settled = HashSet::from([c.root]);
         let mut active = HashSet::from([c.root]);
-        for id in c.order()? {
-            tokio::task::yield_now().await;
-            if !active.contains(&id) {
-                continue;
-            }
-            let b = c.node(id);
-            let mut route = "";
-            if id != c.root {
-                self.budget = self
-                    .budget
-                    .checked_sub(1)
-                    .ok_or("Превышен предел в 1000 шагов.")?;
-                let a = self.cat.iter().find(|a| a.id == b.action).unwrap().clone();
-                let title = format!("{} · №{id} {}", c.name, a.title);
-                self.log(format!("{title}…"));
-                match self.step(b, &a, &inputs, &results).await {
-                    Ok(out) => {
-                        if b.action == "branch" {
-                            route = if out["condition"] == "true" {
-                                "yes"
-                            } else {
-                                "no"
-                            }
+        let activate = |id, route: &str, active: &mut HashSet<u32>| {
+            active.extend(
+                c.connections
+                    .iter()
+                    .filter(|e| e.from == id && e.when == route)
+                    .map(|e| e.to),
+            );
+        };
+        activate(c.root, "", &mut active);
+        let mut running = tokio::task::JoinSet::new();
+        let debug = self.engine.0.lock().unwrap().debugger.is_some();
+        let limit = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        let execution = async {
+            while !pending.is_empty() || !running.is_empty() {
+                self.cancel.check().map_err(|e| e.to_string())?;
+                let ready = pending.iter().position(|id| {
+                    let available = c.connections.iter().filter(|e| e.to == *id)
+                        .all(|e| settled.contains(&e.from));
+                    available && (!active.contains(id) || running.is_empty()
+                        || running.len() < limit && !debug && self.cat.iter()
+                            .any(|a| a.id == c.node(*id).action && a.parallel_safe()))
+                });
+                if let Some(index) = ready {
+                    let id = pending[index];
+                    if !active.contains(&id) {
+                        pending.remove(index);
+                        settled.insert(id);
+                        self.engine.0.lock().unwrap().log.blocks.push(BlockState {
+                            task: 0, command: c.id.clone(), block: id, action: c.node(id).action.clone(), state: "skipped",
+                            error: String::new(), outputs: Vec::new(), safe_results: Values::new(),
+                        });
+                        continue;
+                    }
+                    let node = c.node(id);
+                    let a = self.cat.iter().find(|a| a.id == node.action).unwrap().clone();
+                    let parallel = !debug && a.parallel_safe();
+                    if running.is_empty() || parallel && running.len() < limit {
+                        pending.remove(index);
+                        let (task, token) = self.register_block(&c, id)?;
+                        self.log(format!("{} · №{id} {}…", c.name, a.title));
+                        if parallel {
+                            let mut worker = Run {
+                                engine: self.engine.clone(), reply: None, book: self.book.clone(), cat: self.cat.clone(),
+                                settings: self.settings.clone(), budget: 0, cancel: token.clone(), service: None,
+                                undo: Vec::new(), irreversible: self.irreversible.clone(), spawned: Vec::new(),
+                                selected: None,
+                            };
+                            let args = Self::arguments(node, &inputs, &results);
+                            running.spawn(async move {
+                                let outcome = match args {
+                                    Ok(args) => worker.perform(&a, args).await,
+                                    Err(e) => Err(e),
+                                };
+                                (id, task, a, token, outcome)
+                            });
+                            continue;
                         }
-                        let msg = if matches!(
-                            b.action.as_str(),
-                            "launch"
-                                | "editor"
-                                | "open"
-                                | "browser"
-                                | "terminal"
-                                | "url"
-                                | "video"
-                                | "pages"
-                                | "youtube"
-                                | "search"
-                                | "close"
-                        ) {
-                            "Запрос отправлен"
-                        } else {
-                            "Выполнено"
+                        let previous = std::mem::replace(&mut self.cancel, token.clone());
+                        let mark = self.undo.len();
+                        let job_mark = self.spawned.len();
+                        let outcome = match self.debug_gate(&c.id, id, task).await {
+                            Ok(()) => self.step(node, &a, &inputs, &results).await,
+                            Err(e) => Err(e),
                         };
-                        self.log(format!(
-                            "{title} — {msg} {}",
-                            format_values(&out).chars().take(500).collect::<String>()
-                        ));
-                        for (name, v) in out {
-                            self.engine
-                                .0
-                                .lock()
-                                .unwrap()
-                                .log
-                                .results
-                                .insert(format!("{}.{id}.{name}", c.id), v.clone());
-                            results.insert(format!("{id}.{name}"), v);
+                        self.cancel = previous;
+                        let active_task = self.engine.0.lock().unwrap().tasks.remove(&task).unwrap();
+                        let outcome = if token.stopped() { Err("Остановлено.".into()) } else { outcome };
+                        if outcome.is_err() || token.stopped() {
+                            self.rollback(mark, job_mark).await;
                         }
-                    }
-                    Err(e) => {
-                        let error = format!("{title} — {e}");
-                        if !c
-                            .connections
-                            .iter()
-                            .any(|e| e.from == id && e.when == "error")
-                        {
-                            return Err(error);
-                        }
-                        self.log(error);
-                        route = "error"
+                        let route = self.finish_block(task, &c, &a, &token, outcome, &mut results);
+                        active_task.done.stop();
+                        let route = route?;
+                        settled.insert(id);
+                        activate(id, route, &mut active);
+                        continue;
                     }
                 }
+                let (id, task, a, token, outcome) = tokio::select! {
+                    biased;
+                    _ = self.cancel.wait() => return Err("Остановлено.".into()),
+                    finished = running.join_next() => finished.ok_or("Нет доступного блока.")?.map_err(|e| e.to_string())?,
+                };
+                let active_task = self.engine.0.lock().unwrap().tasks.remove(&task).unwrap();
+                let outcome = if token.stopped() { Err("Остановлено.".into()) } else { outcome };
+                let route = self.finish_block(task, &c, &a, &token, outcome, &mut results);
+                active_task.done.stop();
+                let route = route?;
+                settled.insert(id);
+                activate(id, route, &mut active);
             }
-            for e in &c.connections {
-                if e.from == id && e.when == route {
-                    active.insert(e.to);
+            Ok::<(), String>(())
+        }.await;
+        if execution.is_err() {
+            running.shutdown().await;
+            let mut s = self.engine.0.lock().unwrap();
+            let tasks: Vec<_> = s
+                .log
+                .blocks
+                .iter()
+                .filter(|b| b.command == c.id && b.state == "running")
+                .map(|b| b.task)
+                .collect();
+            for task in tasks {
+                if let Some(active) = s.tasks.remove(&task) {
+                    active.done.stop();
                 }
+                s.log
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.task == task)
+                    .unwrap()
+                    .state = "cancelled";
             }
         }
+        execution?;
         c.outputs
             .iter()
             .map(|(k, v)| Ok((k.clone(), results.get(v).ok_or("Нет результата.")?.clone())))
@@ -498,27 +1099,12 @@ impl Run {
         inputs: &Values,
         results: &Values,
     ) -> Result<Values> {
-        if !a.unavailable.is_empty() {
-            return Err(a.unavailable.clone());
-        }
-        let mut args = Values::new();
-        for (key, s) in &b.fields {
-            let val = match s.source.as_str() {
-                "input" => &inputs[&s.value],
-                "output" => results.get(&s.value).ok_or("Нет результата блока.")?,
-                _ => &s.value,
-            };
-            args.insert(key.clone(), val.clone());
-        }
+        let args = Self::arguments(b, inputs, results)?;
         if b.action == "call" {
             return Box::pin(self.call(&b.command, args)).await;
         }
-        for f in &a.fields {
-            let v = args.remove(&f.name).unwrap_or_default();
-            let val = self.resolve(f, v, false).await?;
-            args.insert(f.name.clone(), val);
-        }
         if b.action == "repeat" {
+            let args = self.resolve_arguments(a, args).await?;
             let key = self.book.get(&b.command)?.inputs[0].name.clone();
             if args["items"].lines().count() > 50 {
                 return Err("Допускается до 50 повторов.".into());
@@ -528,7 +1114,51 @@ impl Run {
             }
             return Ok(Values::new());
         }
-        self.action(a, &args).await
+        self.perform(a, args).await
+    }
+
+    fn arguments(b: &Node, inputs: &Values, results: &Values) -> Result<Values> {
+        b.fields
+            .iter()
+            .map(|(key, s)| {
+                let value = match s.source.as_str() {
+                    "input" => inputs.get(&s.value).ok_or("Нет входного параметра.")?,
+                    "output" => results.get(&s.value).ok_or("Нет результата блока.")?,
+                    _ => &s.value,
+                };
+                Ok((key.clone(), value.clone()))
+            })
+            .collect()
+    }
+
+    async fn resolve_arguments(&mut self, a: &catalog::Action, mut args: Values) -> Result<Values> {
+        self.cancel.check().map_err(|e| e.to_string())?;
+        if !a.unavailable.is_empty() {
+            return Err(a.unavailable.clone());
+        }
+        for f in &a.fields {
+            let v = args.remove(&f.name).unwrap_or_default();
+            let val = self.resolve(f, v, false).await?;
+            args.insert(f.name.clone(), val);
+        }
+        Ok(args)
+    }
+
+    async fn perform(&mut self, a: &catalog::Action, args: Values) -> Result<Values> {
+        let args = self.resolve_arguments(a, args).await?;
+        a.preflight(&args)?;
+        if a.reversible() {
+            return self.action(a, &args).await;
+        }
+        if a.irreversible() && !matches!(a.id.as_str(), "timer" | "notify") {
+            self.mark_irreversible(&a.title);
+        }
+        let cancel = self.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.wait() => Err("Остановлено.".into()),
+            result = self.action(a, &args) => result,
+        }
     }
 }
 

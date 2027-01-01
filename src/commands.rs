@@ -53,6 +53,17 @@ pub async fn save_commands(state: State<'_, Arc<AppState>>, book: Book) -> Resul
     builder::save(state.scenario_path.as_ref().map_err(Clone::clone)?, &book)
 }
 #[tauri::command]
+pub async fn save_commands_partial(
+    state: State<'_, Arc<AppState>>,
+    book: Book,
+    base: Option<Book>,
+) -> Result<builder::SaveReport, String> {
+    let path = state.scenario_path.as_ref().map_err(Clone::clone)?.clone();
+    tokio::task::spawn_blocking(move || builder::save_against(&path, &book, base.as_ref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 pub async fn test_phrase(book: Book, text: String) -> Result<Vec<Hit>, String> {
     book.matches(&text)
 }
@@ -76,6 +87,60 @@ pub async fn run_command(
         .await
 }
 #[tauri::command]
+pub async fn debug_command(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    values: std::collections::BTreeMap<String, String>,
+    breakpoints: Vec<builder::Breakpoint>,
+) -> Result<String, String> {
+    state
+        .engine
+        .start_with_debug(
+            state.command_book()?,
+            vec![Hit {
+                id,
+                name: String::new(),
+                values,
+            }],
+            state.command_settings(),
+            Some(breakpoints),
+        )
+        .await
+}
+
+#[tauri::command]
+pub fn command_debug_control(
+    state: State<'_, Arc<AppState>>,
+    action: &str,
+    breakpoints: Option<Vec<builder::Breakpoint>>,
+) -> Result<(), String> {
+    if action == "breakpoints" {
+        return state
+            .engine
+            .set_breakpoints(breakpoints.unwrap_or_default());
+    }
+    state.engine.debug(action)
+}
+
+#[tauri::command]
+pub async fn stop_command_block(state: State<'_, Arc<AppState>>, task: u64) -> Result<(), String> {
+    state.engine.stop_block(task).await
+}
+
+#[tauri::command]
+pub async fn command_history(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<builder::RunRecord>, String> {
+    state.engine.history().await
+}
+
+#[tauri::command]
+pub async fn finish_command_shutdown(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.engine.shutdown().await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn command_answer(
     state: State<'_, Arc<AppState>>,
     text: String,
@@ -95,8 +160,13 @@ pub fn command_log(state: State<'_, Arc<AppState>>) -> Value {
     json!(state.engine.journal())
 }
 #[tauri::command]
-pub fn stop_command(state: State<'_, Arc<AppState>>, pid: Option<u32>) {
-    state.engine.stop(pid)
+pub async fn stop_command(state: State<'_, Arc<AppState>>, pid: Option<u32>) -> Result<(), String> {
+    if let Some(pid) = pid {
+        state.engine.stop_job(pid).await;
+    } else {
+        state.engine.stop_and_wait().await;
+    }
+    Ok(())
 }
 
 #[tauri::command]

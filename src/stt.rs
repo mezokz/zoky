@@ -9,7 +9,11 @@ const ERROR_BODY_LIMIT: usize = 500;
 const STT_MODEL_ID: &str = "tinyasr";
 
 /// Отправляет PCM16 16 кГц моно в audio.cpp и возвращает распознанный текст.
-pub async fn transcribe(base_url: &str, samples: &[i16], language: &str) -> Result<String, SttError> {
+pub async fn transcribe(
+    base_url: &str,
+    samples: &[i16],
+    language: &str,
+) -> Result<String, SttError> {
     let wav = encode_wav(samples);
     let boundary = boundary();
     let mut body = Vec::new();
@@ -24,10 +28,7 @@ pub async fn transcribe(base_url: &str, samples: &[i16], language: &str) -> Resu
     body.extend_from_slice(b"\r\n");
     write!(&mut body, "--{boundary}--\r\n").expect("write to Vec cannot fail");
 
-    let url = format!(
-        "{}/v1/audio/transcriptions",
-        base_url.trim_end_matches('/')
-    );
+    let url = format!("{}/v1/audio/transcriptions", base_url.trim_end_matches('/'));
     let http = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)

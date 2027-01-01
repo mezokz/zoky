@@ -283,9 +283,7 @@ impl Drop for AudioServer {
 /// spawn_blocking сервер был бы убит сразу после завершения задачи.
 pub async fn start_audio_server(model_path: &Path) -> Result<AudioServer, AudioError> {
     if !model_path.is_file() {
-        return Err(AudioError::ModelMissing(
-            model_path.display().to_string(),
-        ));
+        return Err(AudioError::ModelMissing(model_path.display().to_string()));
     }
     let binary = find_audio_server().ok_or(AudioError::NotFound)?;
     let port = free_port().map_err(AudioError::Port)?;

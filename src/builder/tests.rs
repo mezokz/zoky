@@ -343,3 +343,488 @@ async fn bounded_repeat_rejects_oversized_input_before_side_effects() {
     );
     assert_eq!(engine.results()["sub.1.text"], "B");
 }
+
+fn file_step(dir: &Path, name: &str, fields: serde_json::Value) -> serde_json::Value {
+    let mut fields = fields.as_object().unwrap().clone();
+    fields.insert("dir".into(), json!(literal(dir.to_str().unwrap())));
+    fields.insert("name".into(), json!(literal(name)));
+    fields.into()
+}
+
+fn block_state(engine: &Engine, block: u32) -> serde_json::Value {
+    serde_json::to_value(engine.journal()).unwrap()["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|state| state["block"] == block)
+        .cloned()
+        .unwrap_or_default()
+}
+
+async fn wait_for(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("execution did not reach expected state");
+}
+
+#[test]
+fn saves_independent_command_when_another_edit_is_invalid() {
+    let root = crate::tests::scratch_dir();
+    let path = root.join("scenarios.json");
+    let mut book = example(&[("wait", json!({"seconds":literal("1")}))]);
+    save(&path, &book).unwrap();
+    let mut good = book.commands[0].clone();
+    good.id = "good".into();
+    good.name = "Сохранённая новая команда".into();
+    book.commands[0].name.clear();
+    book.commands.push(good.clone());
+    book.projects.insert("relative".into(), "invalid".into());
+
+    let report = save_partial(&path, &book).unwrap();
+    assert!(report.errors.contains_key("a"));
+    assert!(report.errors.contains_key("project:relative"));
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.commands[0].name, "Проверка");
+    assert_eq!(loaded.commands[1], good);
+    assert!(loaded.projects.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn saves_related_updates_together_beside_invalid_command() {
+    let root = crate::tests::scratch_dir();
+    let path = root.join("scenarios.json");
+    let mut book = example(&[("call", json!({}))]);
+    book.commands[0].blocks[1].command = "sub".into();
+    let mut caller = book.commands[0].clone();
+    caller.id = "b".into();
+    let mut sub = example(&[("wait", json!({"seconds":literal("1")}))])
+        .commands
+        .remove(0);
+    sub.id = "sub".into();
+    book.commands.extend([caller, sub]);
+    save(&path, &book).unwrap();
+    book.commands[2].inputs.push(field("VALUE", "text"));
+    for c in &mut book.commands[..2] {
+        c.blocks[1]
+            .fields
+            .insert("VALUE".into(), literal("changed"));
+    }
+    let mut invalid = book.commands[0].clone();
+    invalid.id = "invalid".into();
+    invalid.blocks.clear();
+    book.commands.push(invalid);
+    let report = save_partial(&path, &book).unwrap();
+    assert_eq!(report.errors.keys().collect::<Vec<_>>(), ["invalid"]);
+    assert_eq!(load(&path).unwrap().commands, book.commands[..3]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn copies_modes_and_relative_and_dangling_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = crate::tests::scratch_dir();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("program"), "echo ok").unwrap();
+    fs::set_permissions(source.join("program"), fs::Permissions::from_mode(0o751)).unwrap();
+    symlink("source", root.join("alias")).unwrap();
+    symlink("program", source.join("link")).unwrap();
+    symlink("missing", source.join("dangling")).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o550)).unwrap();
+    let book = example(&[
+        (
+            "copy",
+            file_step(
+                &root,
+                "copy",
+                json!({"path":literal(source.to_str().unwrap())}),
+            ),
+        ),
+        (
+            "copy",
+            file_step(
+                &root,
+                "standalone",
+                json!({"path":literal(source.join("dangling").to_str().unwrap())}),
+            ),
+        ),
+        (
+            "copy",
+            file_step(
+                &root,
+                "alias-copy",
+                json!({"path":literal(root.join("alias").to_str().unwrap())}),
+            ),
+        ),
+    ]);
+    let engine = Engine::default();
+    let reply = run(&engine, &book, "проверка").await;
+    assert!(reply.starts_with("Выполнено"), "{reply}");
+    let copy = root.join("copy");
+    assert_eq!(
+        fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o550
+    );
+    assert_eq!(
+        fs::metadata(copy.join("program"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o751
+    );
+    assert_eq!(
+        fs::read_link(copy.join("link")).unwrap(),
+        Path::new("program")
+    );
+    assert_eq!(
+        fs::read_link(copy.join("dangling")).unwrap(),
+        Path::new("missing")
+    );
+    assert_eq!(
+        fs::read_link(root.join("standalone")).unwrap(),
+        Path::new("missing")
+    );
+    assert_eq!(
+        fs::read_link(root.join("alias-copy")).unwrap(),
+        Path::new("source")
+    );
+    for dir in [source, copy] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stopping_large_directory_copy_joins_worker_and_removes_staging() {
+    let root = crate::tests::scratch_dir();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let large = source.join("large");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(512 * 1024 * 1024)
+        .unwrap();
+    let book = example(&[(
+        "copy",
+        file_step(
+            &root,
+            "copy",
+            json!({"path":literal(source.to_str().unwrap())}),
+        ),
+    )]);
+    let stages = || {
+        fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".zoky-stage-"))
+            .count()
+    };
+    let engine = Engine::default();
+    let other = engine.clone();
+    let run = tokio::spawn(async move { run(&other, &book, "проверка").await });
+    wait_for(|| stages() != 0).await;
+    assert!(!root.join("copy").exists());
+    engine.stop_and_wait().await;
+    assert!(run.await.unwrap().starts_with("Остановлено"));
+    assert_eq!(stages(), 0);
+    assert!(!root.join("copy").exists());
+    assert_eq!(fs::metadata(large).unwrap().len(), 512 * 1024 * 1024);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn rolls_back_file_actions_in_reverse_on_unhandled_error() {
+    let root = crate::tests::scratch_dir();
+    let original = root.join("original");
+    fs::write(&original, b"preserve").unwrap();
+    let book = example(&[
+        ("mkdir", file_step(&root, "new", json!({}))),
+        (
+            "write",
+            file_step(
+                &root.join("new"),
+                "file",
+                json!({"text":literal("created")}),
+            ),
+        ),
+        (
+            "move",
+            file_step(
+                &root,
+                "moved",
+                json!({"path":literal(original.to_str().unwrap())}),
+            ),
+        ),
+        (
+            "copy",
+            file_step(
+                &root,
+                "copied",
+                json!({"path":literal(root.join("moved").to_str().unwrap())}),
+            ),
+        ),
+        ("program", json!({"exe":literal("/bin/false")})),
+    ]);
+    let engine = Engine::default();
+    let reply = run(&engine, &book, "проверка").await;
+    assert!(reply.contains("кодом 1"), "{reply}");
+    assert_eq!(fs::read(&original).unwrap(), b"preserve");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn rollback_does_not_remove_external_changes_or_replace_original_path() {
+    let root = crate::tests::scratch_dir();
+    let original = root.join("original");
+    fs::write(&original, b"original").unwrap();
+    let book = example(&[
+        (
+            "move",
+            file_step(
+                &root,
+                "moved",
+                json!({"path":literal(original.to_str().unwrap())}),
+            ),
+        ),
+        (
+            "write",
+            file_step(&root, "created", json!({"text":literal("scenario")})),
+        ),
+        ("ask", json!({"prompt":literal("Продолжить?")})),
+        ("program", json!({"exe":literal("/bin/false")})),
+    ]);
+    let engine = Engine::default();
+    assert_eq!(run(&engine, &book, "проверка").await, "Продолжить?");
+    fs::write(root.join("created"), b"external").unwrap();
+    fs::write(&original, b"replacement").unwrap();
+    assert!(
+        engine
+            .resume("да")
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with("Ошибка")
+    );
+    assert_eq!(fs::read(&original).unwrap(), b"replacement");
+    assert_eq!(fs::read(root.join("moved")).unwrap(), b"original");
+    assert_eq!(fs::read(root.join("created")).unwrap(), b"external");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn validates_duration_and_executable_permissions_before_actions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::tests::scratch_dir();
+    let script = root.join("script");
+    fs::write(&script, b"printf ok").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+    let engine = Engine::default();
+    let book = example(&[("program", json!({"exe":literal(script.to_str().unwrap())}))]);
+    assert!(
+        run(&engine, &book, "проверка")
+            .await
+            .contains("Нет доступа")
+    );
+    let book = example(&[("script", json!({"exe":literal(script.to_str().unwrap())}))]);
+    assert!(
+        run(&engine, &book, "проверка")
+            .await
+            .contains("stdout = ok")
+    );
+    let book = example(&[("wait", json!({"seconds":literal("-1")}))]);
+    assert!(run(&engine, &book, "проверка").await.contains("86400"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn parallel_timers_can_cancel_one_block_and_still_join_surviving_branch() {
+    let mut book = example(&[
+        ("wait", json!({"seconds":literal("60")})),
+        ("wait", json!({"seconds":literal("0.3")})),
+        (
+            "format",
+            json!({"text":literal("joined {}"),"value":literal("ok")}),
+        ),
+    ]);
+    let command = &mut book.commands[0];
+    command.connections[1].from = 0;
+    command.connections.push(Edge {
+        from: 1,
+        to: 3,
+        when: String::new(),
+    });
+    let engine = Engine::default();
+    let other = engine.clone();
+    let run = tokio::spawn(async move { run(&other, &book, "проверка").await });
+    wait_for(|| {
+        block_state(&engine, 1)["state"] == "running"
+            && block_state(&engine, 2)["state"] == "running"
+    })
+    .await;
+    assert!(block_state(&engine, 3).is_null());
+    let task = block_state(&engine, 1)["task"].as_u64().unwrap();
+    engine.stop_block(task).await.unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.contains("joined ok"), "{reply}");
+    assert_eq!(block_state(&engine, 1)["state"], "cancelled");
+    assert_eq!(block_state(&engine, 2)["state"], "done");
+    assert_eq!(block_state(&engine, 3)["state"], "done");
+}
+
+#[tokio::test]
+async fn debug_steps_and_continues_to_breakpoint_then_stops() {
+    let book = example(&[
+        ("wait", json!({"seconds":literal("0.01")})),
+        ("wait", json!({"seconds":literal("0.01")})),
+        ("wait", json!({"seconds":literal("0.01")})),
+    ]);
+    let engine = Engine::default();
+    let other = engine.clone();
+    let task = tokio::spawn(async move {
+        let hits = book.matches("проверка").unwrap();
+        other
+            .start_with_debug(
+                book,
+                hits,
+                Settings::default(),
+                Some(vec![
+                    serde_json::from_value(json!({"command":"a","block":3})).unwrap(),
+                ]),
+            )
+            .await
+            .unwrap()
+    });
+    wait_for(|| block_state(&engine, 1)["state"] == "paused").await;
+    engine.debug("step").unwrap();
+    wait_for(|| block_state(&engine, 2)["state"] == "paused").await;
+    assert_eq!(block_state(&engine, 1)["state"], "done");
+    engine.debug("continue").unwrap();
+    wait_for(|| block_state(&engine, 3)["state"] == "paused").await;
+    assert_eq!(block_state(&engine, 2)["state"], "done");
+    engine.stop_and_wait().await;
+    assert_eq!(task.await.unwrap(), "Остановлено");
+    assert_eq!(block_state(&engine, 3)["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn history_survives_reload_without_inputs_outputs_or_raw_errors() {
+    let root = crate::tests::scratch_dir();
+    let path = root.join("scenarios.json");
+    let engine = Engine::with_history(&path);
+    let secret = "PRIVATE_PAYLOAD_78d092";
+    let success = example(&[
+        ("program", json!({"exe":literal("/bin/true")})),
+        (
+            "format",
+            json!({"text":literal("{}"), "value":literal(secret)}),
+        ),
+    ]);
+    assert!(run(&engine, &success, "проверка").await.contains(secret));
+    let failure = example(&[("read", json!({"path":literal(&format!("/{secret}"))}))]);
+    assert!(run(&engine, &failure, "проверка").await.contains(secret));
+    let interrupted = history::Entry::start(&root.join("command-history")).unwrap();
+    drop(interrupted);
+    let reopened = Engine::with_history(&path).history().await.unwrap();
+    assert_eq!(
+        reopened
+            .iter()
+            .map(|r| r.status.as_str())
+            .collect::<Vec<_>>(),
+        ["interrupted", "error", "done"]
+    );
+    assert!(!serde_json::to_string(&reopened).unwrap().contains(secret));
+    assert_eq!(reopened[2].blocks[0].results["code"], "0");
+    assert_eq!(reopened[2].blocks[1].outputs, ["text"]);
+    assert!(reopened[2].blocks[1].results.is_empty());
+    for entry in fs::read_dir(root.join("command-history"))
+        .unwrap()
+        .flatten()
+    {
+        assert!(!fs::read_to_string(entry.path()).unwrap().contains(secret));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stale_save_keeps_concurrent_edits_to_other_commands() {
+    let dir = crate::tests::scratch_dir();
+    let path = dir.join("scenarios.json");
+    let mut baseline = example(&[("wait", json!({"seconds":literal("1")}))]);
+    let mut second = baseline.commands[0].clone();
+    second.id = "b".into();
+    baseline.commands.push(second);
+    save(&path, &baseline).unwrap();
+    let mut disk = baseline.clone();
+    disk.commands[0].name = "На диске".into();
+    save(&path, &disk).unwrap();
+    let mut edited = baseline.clone();
+    edited.commands[1].name = "Локальная правка".into();
+    let report = save_against(&path, &edited, Some(&baseline)).unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(report.book.commands[0].name, "На диске");
+    assert_eq!(report.book.commands[1].name, "Локальная правка");
+
+    edited.commands[0].name = "Конфликт".into();
+    let report = save_against(&path, &edited, Some(&baseline)).unwrap();
+    assert!(report.errors.contains_key("a"));
+    assert_eq!(load(&path).unwrap().commands[0].name, "На диске");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn preflight_reports_invalid_later_timer_before_filesystem_side_effect() {
+    let root = crate::tests::scratch_dir();
+    let book = example(&[
+        ("mkdir", file_step(&root, "not-created", json!({}))),
+        ("wait", json!({"seconds":literal("90000")})),
+    ]);
+    let engine = Engine::default();
+    assert!(run(&engine, &book, "проверка").await.starts_with("Ошибка"));
+    assert!(block_state(&engine, 1).is_null());
+    assert_eq!(block_state(&engine, 2)["state"], "error");
+    assert!(!root.join("not-created").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn rolls_back_copy_of_read_only_directory_without_following_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = crate::tests::scratch_dir();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(root.join("outside"), "unchanged").unwrap();
+    symlink("../outside", source.join("link")).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o550)).unwrap();
+    let book = example(&[
+        (
+            "copy",
+            file_step(
+                &root,
+                "copy",
+                json!({"path":literal(source.to_str().unwrap())}),
+            ),
+        ),
+        ("program", json!({"exe":literal("/bin/false")})),
+    ]);
+    let engine = Engine::default();
+    assert!(run(&engine, &book, "проверка").await.contains("кодом 1"));
+    assert!(!root.join("copy").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("outside")).unwrap(),
+        "unchanged"
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    fs::set_permissions(source, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

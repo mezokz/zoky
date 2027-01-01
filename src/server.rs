@@ -14,6 +14,19 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STDERR_TAIL_LINES: usize = 20;
 const STDERR_LINE_LIMIT: usize = 400;
+/// 99 is the usual "offload every layer" value in guides and configs.
+const ALL_GPU_LAYERS: u32 = 99;
+/// Headroom after automatic fitting; the rest is left for the desktop and
+/// other Vulkan clients that may allocate while the server is running.
+const GPU_FIT_MARGIN_MIB: u32 = 256;
+
+fn gpu_memory_error(details: &str) -> bool {
+    let details = details.to_ascii_lowercase();
+    details.contains("outofdevicememory")
+        || details.contains("out of device memory")
+        || details.contains("cuda_error_out_of_memory")
+        || details.contains("cuda error: out of memory")
+}
 
 pub struct LlamaServer {
     child: Option<Child>,
@@ -26,6 +39,27 @@ impl LlamaServer {
         model_path: &Path,
         gpu_layers: u32,
         context_size: u32,
+    ) -> Result<Self, ServerError> {
+        let auto_layers = gpu_layers >= ALL_GPU_LAYERS;
+        match Self::start_once(model_path, gpu_layers, context_size, auto_layers).await {
+            Err(ServerError::Exited(details))
+                if gpu_layers > 0 && !auto_layers && gpu_memory_error(&details) =>
+            {
+                tracing::warn!(
+                    gpu_layers,
+                    "insufficient GPU memory, retrying with automatic layer fitting"
+                );
+                Self::start_once(model_path, gpu_layers, context_size, true).await
+            }
+            result => result,
+        }
+    }
+
+    async fn start_once(
+        model_path: &Path,
+        gpu_layers: u32,
+        context_size: u32,
+        auto_layers: bool,
     ) -> Result<Self, ServerError> {
         if !model_path.is_file() {
             return Err(ServerError::ModelMissing(model_path.display().to_string()));
@@ -55,7 +89,21 @@ impl LlamaServer {
             .arg("--port")
             .arg(port.to_string())
             .arg("--n-gpu-layers")
-            .arg(gpu_layers.to_string())
+            .arg(if auto_layers {
+                "auto".to_owned()
+            } else {
+                gpu_layers.to_string()
+            });
+        if auto_layers {
+            // Offloading fewer layers halves generation speed; fit as many as
+            // actually fit instead of retrying with a reduced layer count.
+            command
+                .arg("--fit")
+                .arg("on")
+                .arg("--fit-target")
+                .arg(GPU_FIT_MARGIN_MIB.to_string());
+        }
+        command
             .arg("--ctx-size")
             .arg(context_size.to_string())
             .arg("--alias")

@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -169,7 +169,8 @@ pub async fn record_phrase(
             samples.extend_from_slice(&frame);
         }
 
-        if total_frames >= max_frames || (!manual && recording && silence_frames >= SILENCE_FRAMES) {
+        if total_frames >= max_frames || (!manual && recording && silence_frames >= SILENCE_FRAMES)
+        {
             let _ = child.kill().await;
             break;
         }

@@ -247,9 +247,33 @@ const NOT_UNDERSTOOD: &str = "Не понял, повтори, пожалуйс�
 
 /// Основы слов, без которых действие media не выполняется.
 const MEDIA_WORDS: &[&str] = &[
-    "пауз", "плеер", "трек", "песн", "музык", "видео", "ролик", "фильм", "сери", "подкаст",
-    "играй", "воспроизв", "продолж", "останов", "стоп", "следующ", "предыдущ", "прошл",
-    "дальше", "переключ", "перемот", "мотни", "назад", "вперед", "вперёд", "секунд", "минут",
+    "пауз",
+    "плеер",
+    "трек",
+    "песн",
+    "музык",
+    "видео",
+    "ролик",
+    "фильм",
+    "сери",
+    "подкаст",
+    "играй",
+    "воспроизв",
+    "продолж",
+    "останов",
+    "стоп",
+    "следующ",
+    "предыдущ",
+    "прошл",
+    "дальше",
+    "переключ",
+    "перемот",
+    "мотни",
+    "назад",
+    "вперед",
+    "вперёд",
+    "секунд",
+    "минут",
 ];
 
 fn mentions_media(request: &str, history: &[ChatMessage]) -> bool {
@@ -439,7 +463,11 @@ impl Brain {
             ),
             ChatMessage::user(format!("Запрос: {request}\nВывод:\n{output}")),
         ];
-        let text = match self.client.complete(&messages, &action_schema(&["final"])).await {
+        let text = match self
+            .client
+            .complete(&messages, &action_schema(&["final"]))
+            .await
+        {
             Ok(raw) => Self::extract_agent_action(&raw)
                 .ok()
                 .and_then(|action| action.text)
@@ -874,7 +902,9 @@ impl ActionSummary {
 }
 
 /// Модель может прислать 30 вместо "30".
-fn string_or_number<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+fn string_or_number<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
     Ok(match Option::<serde_json::Value>::deserialize(input)? {
         Some(serde_json::Value::String(text)) => Some(text),
         Some(serde_json::Value::Number(number)) => Some(number.to_string()),
@@ -911,7 +941,13 @@ impl AgentAction {
         let raw = self.action.trim().to_lowercase().replace(['-', ' '], "_");
         if matches!(
             raw.as_str(),
-            "open" | "open_app" | "open_url" | "open_path" | "run_command" | "launch_app" | "find_apps"
+            "open"
+                | "open_app"
+                | "open_url"
+                | "open_path"
+                | "run_command"
+                | "launch_app"
+                | "find_apps"
         ) {
             return "open".to_owned();
         }
@@ -952,9 +988,15 @@ impl AgentAction {
 
     /// Что открыть: принимаем любое из полей, в которое модель это положила.
     pub fn target(&self) -> Option<&str> {
-        [&self.target, &self.url, &self.path, &self.query, &self.command]
-            .into_iter()
-            .find_map(|value| value.as_deref())
+        [
+            &self.target,
+            &self.url,
+            &self.path,
+            &self.query,
+            &self.command,
+        ]
+        .into_iter()
+        .find_map(|value| value.as_deref())
     }
 
     pub fn command(&self) -> Option<&str> {
@@ -979,7 +1021,6 @@ impl AgentAction {
             .or(self.command.as_deref())
             .or(self.text.as_deref())
     }
-
 }
 
 #[derive(Debug, Serialize)]

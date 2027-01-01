@@ -1,11 +1,13 @@
 mod actions;
 pub mod assistant;
 mod catalog;
+mod history;
 mod runner;
 use crate::{desktop, scenarios};
 pub use catalog::catalog;
+pub use history::Record as RunRecord;
 use regex::Regex;
-pub use runner::Engine;
+pub use runner::{Breakpoint, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap as Map, HashMap, HashSet},
@@ -16,7 +18,7 @@ use zoky_app::apps;
 type Values = Map<String, String>;
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Field {
     name: String,
@@ -26,12 +28,12 @@ pub struct Field {
     default: String,
     choices: Vec<String>,
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Source {
     source: String,
     value: String,
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Node {
     id: u32,
     x: f64,
@@ -43,14 +45,14 @@ pub struct Node {
     #[serde(default)]
     command: String,
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Edge {
     from: u32,
     to: u32,
     #[serde(default)]
     when: String,
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Command {
     id: String,
     name: String,
@@ -208,22 +210,315 @@ pub fn load(path: &Path) -> Result<Book> {
     }
     Ok(book)
 }
+#[derive(Serialize)]
+pub struct SaveReport {
+    pub book: Book,
+    pub errors: Values,
+}
+
 pub fn save(path: &Path, book: &Book) -> Result<()> {
-    book.validate()?;
-    let path = path.with_file_name("commands.json");
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        fs::create_dir_all(path.parent().unwrap())?;
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("lock"))?;
-        lock.lock()?;
-        fs::write(&temp, serde_json::to_vec_pretty(book)?)?;
-        fs::rename(&temp, &path)
+    let report = save_partial(path, book)?;
+    if report.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(report.errors.into_values().collect::<Vec<_>>().join("\n"))
+    }
+}
+
+pub fn save_partial(path: &Path, desired: &Book) -> Result<SaveReport> {
+    save_against(path, desired, None)
+}
+
+pub fn save_against(path: &Path, desired: &Book, base: Option<&Book>) -> Result<SaveReport> {
+    use std::{
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::{AtomicU64, Ordering},
     };
-    write().map_err(|e| format!("Не удалось сохранить команды. {e}"))
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    if desired.version != 1 {
+        return Err("Неизвестная версия команд.".into());
+    }
+    let file = path.with_file_name("commands.json");
+    fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+
+    let mut errors = Values::new();
+    let updated = if let Some(base) = base {
+        let latest = load(path)?;
+        Some(rebase_book(base, desired, &latest, &mut errors))
+    } else {
+        None
+    };
+    let desired = updated.as_ref().unwrap_or(desired);
+    let mut report = SaveReport {
+        book: desired.clone(),
+        errors,
+    };
+    if desired.validate().is_err() {
+        let previous = load(path)?;
+        let mut projects = desired.projects.clone();
+        projects.retain(|name, dir| {
+            if !name.trim().is_empty() && Path::new(dir).is_absolute() {
+                return true;
+            }
+            report.errors.insert(
+                format!("project:{name}"),
+                format!("Для проекта «{name}» нужны имя и полный путь."),
+            );
+            false
+        });
+        for (name, dir) in previous.projects {
+            if report.errors.contains_key(&format!("project:{name}")) {
+                projects.insert(name, dir);
+            }
+        }
+        let mut book = Book {
+            version: 1,
+            commands: previous.commands,
+            projects,
+        };
+        let mut pending = Vec::new();
+        let mut counts = HashMap::new();
+        for c in &desired.commands {
+            *counts.entry(&c.id).or_insert(0) += 1;
+        }
+        for c in &desired.commands {
+            if counts[&c.id] > 1 {
+                report.errors.insert(
+                    c.id.clone(),
+                    format!("«{}» — повторяется идентификатор.", c.name),
+                );
+            } else if book.get(&c.id).ok() != Some(c) {
+                pending.push((c.id.clone(), Some(c)));
+            }
+        }
+        for c in &book.commands {
+            if !counts.contains_key(&c.id) {
+                pending.push((c.id.clone(), None));
+            }
+        }
+
+        // Callee signature changes may require updating several callers together.
+        // If a related edit fails, try its directed dependencies and then the edit alone.
+        while !pending.is_empty() {
+            let all = patch_book(&book, &pending);
+            if all.validate().is_ok() {
+                book = all;
+                for (id, _) in &pending {
+                    report.errors.remove(id);
+                }
+                break;
+            }
+            let mut applied = Vec::new();
+            for (id, command) in &pending {
+                let attempts = [
+                    related_changes(&book, &pending, id, true),
+                    related_changes(&book, &pending, id, false),
+                    vec![(id.clone(), *command)],
+                ];
+                let mut last_error = String::new();
+                let mut tried = HashSet::new();
+                for changes in attempts {
+                    if !tried.insert(
+                        changes
+                            .iter()
+                            .map(|(key, _)| key.clone())
+                            .collect::<Vec<_>>(),
+                    ) {
+                        continue;
+                    }
+                    let candidate = patch_book(&book, &changes);
+                    match candidate.validate() {
+                        Ok(()) => {
+                            book = candidate;
+                            for (key, _) in &changes {
+                                report.errors.remove(key);
+                            }
+                            applied = changes;
+                            break;
+                        }
+                        Err(e) => last_error = e,
+                    }
+                }
+                if !applied.is_empty() {
+                    break;
+                }
+                let name = command.map(|c| c.name.as_str()).unwrap_or(id);
+                report
+                    .errors
+                    .insert(id.clone(), format!("«{name}» — {last_error}"));
+            }
+            if applied.is_empty() {
+                break;
+            }
+            pending.retain(|(key, _)| !applied.iter().any(|(id, _)| id == key));
+        }
+        book.validate()?;
+        report.book = book;
+    }
+
+    let (temp, mut out) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = file.with_extension(format!("{}-{serial}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(out) => break (temp, out),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Не удалось сохранить команды. {e}")),
+        }
+    };
+    let mut write = || -> std::io::Result<()> {
+        out.write_all(&serde_json::to_vec_pretty(&report.book)?)?;
+        out.sync_all()?;
+        fs::rename(&temp, &file)?;
+        fs::File::open(file.parent().unwrap())?.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_file(temp);
+        return Err(format!("Не удалось сохранить команды. {e}"));
+    }
+    Ok(report)
+}
+
+fn rebase_book(base: &Book, draft: &Book, latest: &Book, errors: &mut Values) -> Book {
+    let pick = |before, edited, actual| {
+        if actual == before || actual == edited {
+            Some(edited)
+        } else if edited == before {
+            Some(actual)
+        } else {
+            None
+        }
+    };
+    let mut result = draft.clone();
+    let mut seen = HashSet::new();
+    let ids = draft
+        .commands
+        .iter()
+        .chain(&latest.commands)
+        .chain(&base.commands)
+        .filter_map(|c| seen.insert(&c.id).then_some(&c.id))
+        .collect::<Vec<_>>();
+    result.commands.clear();
+    for id in ids {
+        let edits = draft
+            .commands
+            .iter()
+            .filter(|c| &c.id == id)
+            .collect::<Vec<_>>();
+        let edited = edits.first().copied();
+        let actual = latest.get(id).ok();
+        if edits.len() > 1 {
+            result.commands.extend(edits.into_iter().cloned());
+            continue;
+        }
+        let before = base.get(id).ok();
+        if let Some(selected) = pick(before, edited, actual) {
+            result.commands.extend(selected.cloned());
+        } else {
+            errors.insert(
+                id.clone(),
+                format!(
+                    "«{}» — сохранённая версия изменилась.",
+                    edited.or(actual).or(before).unwrap().name
+                ),
+            );
+            result.commands.extend(actual.cloned());
+        }
+    }
+    let names = draft
+        .projects
+        .keys()
+        .chain(latest.projects.keys())
+        .chain(base.projects.keys())
+        .cloned()
+        .collect::<HashSet<_>>();
+    for name in names {
+        let before = base.projects.get(&name);
+        let edited = draft.projects.get(&name);
+        let actual = latest.projects.get(&name);
+        let selected = if actual == before || actual == edited {
+            edited
+        } else if edited == before {
+            actual
+        } else {
+            errors.insert(
+                format!("project:{name}"),
+                format!("«{name}» — сохранённый путь проекта изменился."),
+            );
+            actual
+        };
+        if let Some(value) = selected {
+            result.projects.insert(name, value.clone());
+        } else {
+            result.projects.remove(&name);
+        }
+    }
+    result
+}
+
+fn related_changes<'a>(
+    book: &Book,
+    pending: &[(String, Option<&'a Command>)],
+    first: &str,
+    include_callers: bool,
+) -> Vec<(String, Option<&'a Command>)> {
+    let calls = |from: &Command, to: &str| {
+        from.blocks
+            .iter()
+            .any(|b| matches!(b.action.as_str(), "call" | "repeat") && b.command == to)
+    };
+    let mut found = HashSet::from([first]);
+    let mut todo = vec![first];
+    while let Some(id) = todo.pop() {
+        let new = pending
+            .iter()
+            .find(|(key, _)| key == id)
+            .and_then(|(_, c)| *c);
+        let old = book.get(id).ok();
+        for (key, other) in pending {
+            let callee = new.is_some_and(|c| calls(c, key));
+            let related = include_callers
+                && (old.is_some_and(|c| calls(c, key))
+                    || other.is_some_and(|c| calls(c, id))
+                    || book.get(key).is_ok_and(|c| calls(c, id)));
+            if (callee || related) && found.insert(key) {
+                todo.push(key);
+            }
+        }
+    }
+    pending
+        .iter()
+        .filter(|(id, _)| found.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn patch_book(book: &Book, changes: &[(String, Option<&Command>)]) -> Book {
+    let mut book = book.clone();
+    for (id, desired) in changes {
+        let index = book.commands.iter().position(|c| &c.id == id);
+        match (index, desired) {
+            (Some(i), Some(c)) => book.commands[i] = (*c).clone(),
+            (Some(i), None) => {
+                book.commands.remove(i);
+            }
+            (None, Some(c)) => book.commands.push((*c).clone()),
+            (None, None) => {}
+        }
+    }
+    book
 }
 
 fn pattern(c: &Command, phrase: &str) -> Result<Regex> {

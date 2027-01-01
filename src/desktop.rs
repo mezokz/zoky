@@ -129,12 +129,18 @@ fn executable_path_with(
 ) -> Result<PathBuf, String> {
     if name.is_empty()
         || name.starts_with('-')
-        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
         || matches!(name, "." | "..")
     {
-        return Err(format!("Укажите имя исполняемого файла {kind} без пути и аргументов."));
+        return Err(format!(
+            "Укажите имя исполняемого файла {kind} без пути и аргументов."
+        ));
     }
-    find(name).ok_or_else(|| format!("Исполняемый файл {kind} «{name}» не найден в PATH. Проверьте имя и установку."))
+    find(name).ok_or_else(|| {
+        format!("Исполняемый файл {kind} «{name}» не найден в PATH. Проверьте имя и установку.")
+    })
 }
 
 pub fn open_with_system(target: &str) -> Result<(), String> {
@@ -208,21 +214,24 @@ pub fn system_file_manager_name(apps: &[InstalledApp]) -> Option<String> {
 }
 
 pub fn automatic_terminal_name(find: impl Fn(&str) -> Option<PathBuf>) -> Option<String> {
-    TERMINALS.iter().find(|name| find(name).is_some()).map(|name| {
-        match *name {
-            "konsole" => "Konsole",
-            "xfce4-terminal" => "Xfce Terminal",
-            "gnome-terminal" => "GNOME Terminal",
-            "qterminal" => "QTerminal",
-            "mate-terminal" => "MATE Terminal",
-            "lxterminal" => "LXTerminal",
-            "xterm" => "XTerm",
-            "kitty" => "kitty",
-            "alacritty" => "Alacritty",
-            _ => "системный терминал",
-        }
-        .to_owned()
-    })
+    TERMINALS
+        .iter()
+        .find(|name| find(name).is_some())
+        .map(|name| {
+            match *name {
+                "konsole" => "Konsole",
+                "xfce4-terminal" => "Xfce Terminal",
+                "gnome-terminal" => "GNOME Terminal",
+                "qterminal" => "QTerminal",
+                "mate-terminal" => "MATE Terminal",
+                "lxterminal" => "LXTerminal",
+                "xterm" => "XTerm",
+                "kitty" => "kitty",
+                "alacritty" => "Alacritty",
+                _ => "системный терминал",
+            }
+            .to_owned()
+        })
 }
 
 pub fn automatic_terminal_command() -> Option<String> {
@@ -506,12 +515,15 @@ mod tests {
         let dir = crate::tests::scratch_dir();
         let terminal = dir.join("konsole");
         fs::write(&terminal, b"stub").unwrap();
-        let resolve = |name| terminal_path_with(name, |name| find_executable_in(name, dir.as_os_str()));
+        let resolve =
+            |name| terminal_path_with(name, |name| find_executable_in(name, dir.as_os_str()));
         assert!(resolve("konsole").unwrap_err().contains("не найден в PATH"));
         fs::set_permissions(&terminal, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(resolve("konsole").unwrap(), terminal);
         for input in ["konsole --new-tab", "konsole;true", "/usr/bin/konsole"] {
-            assert!(terminal_path_with(input, |_| panic!("invalid name reached PATH lookup")).is_err());
+            assert!(
+                terminal_path_with(input, |_| panic!("invalid name reached PATH lookup")).is_err()
+            );
         }
         let _ = fs::remove_dir_all(dir);
     }

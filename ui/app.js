@@ -1677,6 +1677,7 @@ function leaveWorkspaceScreen(section, hide) {
 }
 
 function setNavigation(mode) {
+  if (mode === "chat" && workspace.classList.contains("workspace--scenarios") && !scenarioEditor.confirmLeave()) return;
   const leavingScenarios = mode === "chat" && workspace.classList.contains("workspace--scenarios");
   const tabs = { chat: chatOpenButton, voice: voiceOpenButton, scenarios: scenariosOpenButton };
   for (const [name, button] of Object.entries(tabs)) {
@@ -1725,6 +1726,7 @@ async function openVoice() {
   if (!invoke || voiceOpen) {
     return;
   }
+  if (workspace.classList.contains("workspace--scenarios") && !scenarioEditor.confirmLeave()) return;
   voiceOpen = true;
   setVoiceMuted(false);
   voicePendingTerminal = false;

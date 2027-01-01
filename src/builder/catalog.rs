@@ -10,6 +10,76 @@ pub struct Action {
     pub unavailable: String,
 }
 
+impl Action {
+    pub fn parallel_safe(&self) -> bool {
+        matches!(
+            self.id.as_str(),
+            "wait"
+                | "timer"
+                | "http"
+                | "extract"
+                | "format"
+                | "filter"
+                | "equals"
+                | "branch"
+                | "time"
+                | "battery"
+                | "network"
+        )
+    }
+    pub fn reversible(&self) -> bool {
+        matches!(self.id.as_str(), "mkdir" | "write" | "copy" | "move")
+    }
+    pub fn irreversible(&self) -> bool {
+        self.external_request()
+            || matches!(
+                self.id.as_str(),
+                "program"
+                    | "script"
+                    | "trash"
+                    | "play"
+                    | "pause"
+                    | "previous"
+                    | "next"
+                    | "seek"
+                    | "volume"
+                    | "device"
+                    | "brightness"
+                    | "lock"
+                    | "clipboard"
+                    | "activate"
+                    | "place"
+                    | "workspace"
+                    | "keys"
+                    | "timer"
+                    | "notify"
+                    | "activate_tab"
+                    | "navigate"
+                    | "fill"
+            )
+    }
+    pub fn external_request(&self) -> bool {
+        matches!(
+            self.id.as_str(),
+            "launch"
+                | "editor"
+                | "open"
+                | "browser"
+                | "terminal"
+                | "url"
+                | "video"
+                | "pages"
+                | "youtube"
+                | "search"
+                | "close"
+        )
+    }
+}
+
+fn tool_available(name: &str) -> bool {
+    desktop::find_executable(name).is_some_and(|p| actions::access(&p, libc::X_OK).is_ok())
+}
+
 pub fn catalog() -> Vec<Action> {
     let mut items = vec![];
     let mut add = |id: &str, title: &str, fields: &str, outputs: &str, requires: &str| {
@@ -31,7 +101,7 @@ pub fn catalog() -> Vec<Action> {
                 .collect()
         };
         let unavailable = match requires {
-            "extension" if desktop::find_executable("zoky-browser-bridge").is_none() => {
+            "extension" if !tool_available("zoky-browser-bridge") => {
                 "Нужны расширение браузера и программа связи zoky-browser-bridge.".into()
             }
             "extension" => String::new(),
@@ -39,9 +109,7 @@ pub fn catalog() -> Vec<Action> {
                 "Нужен сеанс X11 с поддержкой управления окнами.".into()
             }
             "X11" => {
-                if desktop::find_executable(if id == "keys" { "xdotool" } else { "wmctrl" })
-                    .is_none()
-                {
+                if !tool_available(if id == "keys" { "xdotool" } else { "wmctrl" }) {
                     format!(
                         "Установите {}.",
                         if id == "keys" { "xdotool" } else { "wmctrl" }
@@ -53,7 +121,7 @@ pub fn catalog() -> Vec<Action> {
             "" | "Сеть" | "Интернет" | "Локальный сервис" => {
                 String::new()
             }
-            tool if desktop::find_executable(tool).is_none() => format!("Установите {tool}."),
+            tool if !tool_available(tool) => format!("Установите {tool}."),
             _ => String::new(),
         };
         items.push(Action {
@@ -86,7 +154,13 @@ pub fn catalog() -> Vec<Action> {
         "",
         "gio",
     );
-    add("running", "Приложение запущено?", app, "yes:bool:Приложение запущено?", "");
+    add(
+        "running",
+        "Приложение запущено?",
+        app,
+        "yes:bool:Приложение запущено?",
+        "",
+    );
     add("close", "Запросить закрытие приложения", app, "", "");
     add("browser", "Открыть браузер", "", "", "");
     add("terminal", "Открыть терминал", "", "", "");
